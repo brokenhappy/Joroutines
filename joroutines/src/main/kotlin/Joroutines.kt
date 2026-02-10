@@ -3,6 +3,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Semaphore
 import java.util.concurrent.StructuredTaskScope
 import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Represents a STRUctured STReaM. A Stream, but it's compatible with structured concurrency.
@@ -56,33 +57,40 @@ fun <T> joroutineScope(block: JoroutineScope.() -> T): T = joroutineScopeInterna
 
 fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouAreUsingResourceFunctionCorrectly): Resource<T> = object : Resource<T> {
     override fun use(consumer: Resource.ResourceConsumer<T>) {
-        joroutineScope {
-            val passFuture = CompletableFuture<T>()
-            val finishFuture = CompletableFuture<Unit>()
-            launch {
-                val childScope = this
+        var consumerException: Throwable? = null
+        try {
+            joroutineScope {
+                val passFuture = CompletableFuture<T>()
+                val finishFuture = CompletableFuture<Unit>()
+                launch {
+                    val childScope = this
+                    try {
+                        resourceProducer(object : ResourcePasser<T>, JoroutineScope by childScope {
+                            override fun pass(resource: T): ProofYouAreUsingResourceFunctionCorrectly {
+                                passFuture.complete(resource)
+                                finishFuture.get()
+                                return ProofYouAreUsingResourceFunctionCorrectly.Instance
+                            }
+                        })
+                    } catch (e: Throwable) {
+                        passFuture.completeExceptionally(e)
+                        throw e
+                    }
+                }
                 try {
-                    resourceProducer(object: ResourcePasser<T>, JoroutineScope by childScope {
-                        override fun pass(resource: T): ProofYouAreUsingResourceFunctionCorrectly {
-                            passFuture.complete(resource)
-                            finishFuture.get()
-                            return ProofYouAreUsingResourceFunctionCorrectly.Instance
-                        }
-                    })
+                    consumer.consume(passFuture.get())
+                    finishFuture.complete(Unit)
                 } catch (e: Throwable) {
-                    passFuture.completeExceptionally(e)
+                    consumerException = e
+                    finishFuture.completeExceptionally(e)
                     throw e
                 }
             }
-            try {
-                consumer.consume(passFuture.get())
-                finishFuture.complete(Unit)
-            } catch (e: Throwable) {
-                finishFuture.completeExceptionally(e)
-                throw e
-            }
+        } catch (e: Throwable) {
+            // If consumer threw an exception, propagate that directly instead of the wrapped version
+            consumerException?.let { throw it }
+            throw e
         }
-
     }
 }
 
@@ -90,22 +98,50 @@ open class ProofYouAreUsingResourceFunctionCorrectly private constructor() {
     internal object Instance: ProofYouAreUsingResourceFunctionCorrectly()
 }
 
-private fun <T> joroutineScopeInternal(forkScope: StructuredTaskScope<in Any, in Any>, block: (JoroutineScope) -> T): T = try {
-    block(object: JoroutineScope {
+private val CancelledBeforeStarted = Object()
+
+private fun <T> joroutineScopeInternal(
+    forkScope: StructuredTaskScope<in Any, in Any>,
+    block: (JoroutineScope) -> T
+): T = try {
+    block(object : JoroutineScope {
         override fun launch(block: JoroutineScope.() -> Unit): StructuredTask {
-            val childForkScope = StructuredTaskScope.open<Any?, Any?>(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow())
+            val completion = CompletableFuture<Unit>()
+            val threadOrCancelled = AtomicReference<Any?>(null)
             forkScope.fork<Unit> {
-                joroutineScopeInternal(childForkScope) { scope ->
-                    scope.block()
+                val ownerThread = Thread.currentThread()
+                // Try to set the thread; if already cancelled, interrupt immediately
+                if (!threadOrCancelled.compareAndSet(null, ownerThread)) {
+                    ownerThread.interrupt()
+                    return@fork
+                }
+                val childForkScope =
+                    StructuredTaskScope.open<Any?, Any?>(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow())
+                try {
+                    joroutineScopeInternal(childForkScope) { scope ->
+                        scope.block()
+                    }
+                    completion.complete(Unit)
+                } catch (e: Throwable) {
+                    completion.completeExceptionally(e)
+                    throw e
+                } finally {
+                    try {
+                        childForkScope.close()
+                    } catch (e: IllegalStateException) {
+                    }
                 }
             }
-            return object: StructuredTask {
+            return object : StructuredTask {
                 override fun join() {
-                    childForkScope.join()
+                    completion.get()
                 }
 
                 override fun close() {
-                    childForkScope.close()
+                    val current = threadOrCancelled.getAndSet(CancelledBeforeStarted)
+                    if (current is Thread) {
+                        current.interrupt()
+                    }
                 }
             }
         }
@@ -115,7 +151,7 @@ private fun <T> joroutineScopeInternal(forkScope: StructuredTaskScope<in Any, in
             val childTask = launch {
                 deferred.complete(block())
             }
-            return object: DeferredTask<T> {
+            return object : DeferredTask<T> {
                 override fun join() {
                     childTask.join()
                 }
@@ -130,8 +166,15 @@ private fun <T> joroutineScopeInternal(forkScope: StructuredTaskScope<in Any, in
         }
     })
 } finally {
-    forkScope.join()
-    forkScope.close()
+    if (Thread.currentThread().isInterrupted) {
+        try {
+            forkScope.close()
+        } catch (e: IllegalStateException) {
+        }
+    } else {
+        forkScope.join()
+        forkScope.close()
+    }
 }
 
 private val StopSignal = object {}
