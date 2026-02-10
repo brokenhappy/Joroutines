@@ -1,0 +1,222 @@
+import java.util.Queue
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Semaphore
+import java.util.concurrent.StructuredTaskScope
+import java.util.concurrent.SynchronousQueue
+
+/**
+ * Represents a STRUctured STReaM. A Stream, but it's compatible with structured concurrency.
+ */
+interface Strum<out T> {
+    fun interface StructuredStreamConsumer<in T> {
+        fun accept(value: T)
+    }
+
+    fun forEach(consumer: StructuredStreamConsumer<T>)
+}
+
+interface StructuredStreamElementPasser<T>: JoroutineScope {
+    fun pass(element: T)
+}
+
+fun <T> strum(producer: StructuredStreamElementPasser<T>.() -> Unit): Strum<T> = RendezvousStructuredStream(producer)
+fun <T> channelStrum(producer: StructuredStreamElementPasser<T>.() -> Unit): Strum<T> =
+    QueueBackedStructuredStream(producer, 0)
+
+interface Resource<out T> {
+    fun interface ResourceConsumer<in T> {
+        fun consume(value: T)
+    }
+
+    fun use(consumer: ResourceConsumer<T>)
+}
+
+interface ResourcePasser<T>: JoroutineScope {
+    /** Passes the resource produced by a producer to a resource consumer */
+    fun pass(resource: T): ProofYouAreUsingResourceFunctionCorrectly
+}
+
+interface JoroutineScope {
+    fun launch(block: JoroutineScope.() -> Unit): StructuredTask
+    fun <T> async(block: JoroutineScope.() -> T): DeferredTask<T>
+}
+
+interface StructuredTask {
+    fun join()
+    fun close()
+}
+interface DeferredTask<T>: StructuredTask {
+    fun await(): T
+}
+
+fun <T> joroutineScope(block: JoroutineScope.() -> T): T = joroutineScopeInternal(
+    StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow()),
+    block,
+)
+
+fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouAreUsingResourceFunctionCorrectly): Resource<T> = object : Resource<T> {
+    override fun use(consumer: Resource.ResourceConsumer<T>) {
+        joroutineScope {
+            val passFuture = CompletableFuture<T>()
+            val finishFuture = CompletableFuture<Unit>()
+            launch {
+                val childScope = this
+                try {
+                    resourceProducer(object: ResourcePasser<T>, JoroutineScope by childScope {
+                        override fun pass(resource: T): ProofYouAreUsingResourceFunctionCorrectly {
+                            passFuture.complete(resource)
+                            finishFuture.get()
+                            return ProofYouAreUsingResourceFunctionCorrectly.Instance
+                        }
+                    })
+                } catch (e: Throwable) {
+                    passFuture.completeExceptionally(e)
+                    throw e
+                }
+            }
+            try {
+                consumer.consume(passFuture.get())
+                finishFuture.complete(Unit)
+            } catch (e: Throwable) {
+                finishFuture.completeExceptionally(e)
+                throw e
+            }
+        }
+
+    }
+}
+
+open class ProofYouAreUsingResourceFunctionCorrectly private constructor() {
+    internal object Instance: ProofYouAreUsingResourceFunctionCorrectly()
+}
+
+private fun <T> joroutineScopeInternal(forkScope: StructuredTaskScope<in Any, in Any>, block: (JoroutineScope) -> T): T = try {
+    block(object: JoroutineScope {
+        override fun launch(block: JoroutineScope.() -> Unit): StructuredTask {
+            val childForkScope = StructuredTaskScope.open<Any?, Any?>(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow())
+            forkScope.fork<Unit> {
+                joroutineScopeInternal(childForkScope) { scope ->
+                    scope.block()
+                }
+            }
+            return object: StructuredTask {
+                override fun join() {
+                    childForkScope.join()
+                }
+
+                override fun close() {
+                    childForkScope.close()
+                }
+            }
+        }
+
+        override fun <T> async(block: JoroutineScope.() -> T): DeferredTask<T> {
+            val deferred = CompletableFuture<T>()
+            val childTask = launch {
+                deferred.complete(block())
+            }
+            return object: DeferredTask<T> {
+                override fun join() {
+                    childTask.join()
+                }
+
+                override fun close() {
+                    childTask.close()
+                    deferred.cancel(/* mayInterruptIfRunning = */ true)
+                }
+
+                override fun await(): T = deferred.get()
+            }
+        }
+    })
+} finally {
+    forkScope.join()
+    forkScope.close()
+}
+
+private val StopSignal = object {}
+private val NullSignal = object {}
+
+private interface FusableStructuredStream<T> {
+    fun withNewCapacity(capacity: Int): Strum<T>
+}
+
+private class QueueBackedStructuredStream<T>(
+    private val producer: StructuredStreamElementPasser<T>.() -> Unit,
+    private val capacity: Int,
+): Strum<T>, FusableStructuredStream<T> {
+    override fun withNewCapacity(capacity: Int): Strum<T> = when (capacity) {
+        0 -> RendezvousStructuredStream(producer)
+        this.capacity -> this
+        else -> QueueBackedStructuredStream(producer, capacity)
+    }
+
+    override fun forEach(consumer: Strum.StructuredStreamConsumer<T>) {
+        strumInternal(
+            producer,
+            consumer,
+            createTransferQueue = { SynchronousQueue() },
+            putInTransferQueue = { it, item -> it.put(item) },
+            takeFromTransferQueue = { it.take() },
+            createFinishSignal = { }, // Don't await finishing of consumer
+            acquireFinishSignal = { }, // Don't await finishing of consumer
+            releaseFinishSignal = { }, // Don't await finishing of consumer
+        )
+    }
+}
+
+private class RendezvousStructuredStream<T>(
+    private val producer: StructuredStreamElementPasser<T>.() -> Unit,
+): Strum<T>, FusableStructuredStream<T> {
+    override fun withNewCapacity(capacity: Int): Strum<T> =
+        if (capacity == 0) this else QueueBackedStructuredStream(producer, capacity)
+
+    override fun forEach(consumer: Strum.StructuredStreamConsumer<T>) {
+        strumInternal(
+            producer,
+            consumer,
+            createTransferQueue = { SynchronousQueue() },
+            putInTransferQueue = { it, item -> it.put(item) },
+            takeFromTransferQueue = { it.take() },
+            createFinishSignal = { Semaphore(0) },
+            acquireFinishSignal = { it.acquire() },
+            releaseFinishSignal = { it.release() },
+        )
+    }
+}
+
+private inline fun <T, TransferQueue : Queue<Any>, FinishSignal> strumInternal(
+    noinline producer: StructuredStreamElementPasser<T>.() -> Unit,
+    consumer: Strum.StructuredStreamConsumer<T>,
+    crossinline createTransferQueue: () -> TransferQueue,
+    crossinline putInTransferQueue: (TransferQueue, Any) -> Unit,
+    crossinline takeFromTransferQueue: (TransferQueue) -> Any,
+    crossinline createFinishSignal: () -> FinishSignal,
+    crossinline acquireFinishSignal: (FinishSignal) -> Unit,
+    crossinline releaseFinishSignal: (FinishSignal) -> Unit,
+) {
+    joroutineScope {
+        val itemTransferQueue = createTransferQueue()
+        val finishSignal = createFinishSignal()
+        launch {
+            val childScope = this
+            try {
+                producer(object : StructuredStreamElementPasser<T>, JoroutineScope by childScope {
+                    override fun pass(element: T) {
+                        putInTransferQueue(itemTransferQueue, element ?: NullSignal)
+                        acquireFinishSignal(finishSignal)
+                    }
+                })
+            } finally {
+                putInTransferQueue(itemTransferQueue, StopSignal)
+            }
+        }
+
+        while (true) {
+            val item = takeFromTransferQueue(itemTransferQueue)
+            if (item === StopSignal) break
+            consumer.accept(item.takeUnless { it === NullSignal } as T)
+            releaseFinishSignal(finishSignal)
+        }
+    }
+}
