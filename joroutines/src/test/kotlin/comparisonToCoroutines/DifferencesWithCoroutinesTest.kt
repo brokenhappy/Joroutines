@@ -1,3 +1,6 @@
+package comparisonToCoroutines
+
+import joroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
