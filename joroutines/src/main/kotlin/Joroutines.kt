@@ -44,16 +44,86 @@ interface JoroutineScope {
 
 interface StructuredTask {
     fun join()
-    fun close()
+    fun cancel()
 }
 interface DeferredTask<T>: StructuredTask {
     fun await(): T
 }
 
-fun <T> joroutineScope(block: JoroutineScope.() -> T): T = joroutineScopeInternal(
-    StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow()),
-    block,
-)
+fun <T> joroutineScope(block: JoroutineScope.() -> T): T =
+    StructuredTaskScope.open<Any?, Any?>(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow()).use { forkScope ->
+        block(object : JoroutineScope {
+            override fun launch(block: JoroutineScope.() -> Unit): StructuredTask {
+                val completion = CompletableFuture<Unit>()
+                val threadOrCancelled = AtomicReference<Any?>(null)
+                forkScope.fork<Unit> {
+                    val ownerThread = Thread.currentThread()
+                    if (!threadOrCancelled.compareAndSet(null, ownerThread)) {
+                        ownerThread.interrupt()
+                        return@fork
+                    }
+
+                    try {
+                        joroutineScope { block() }
+                    } catch (t: InterruptedException) {
+                        // In this situation we aren't entirely sure what's happening, yet.
+                        // It's important for us to differentiate between whether only our thread is being canceled
+                        // or whether it came from above. We should only rethrow the exception in the latter case.
+                        if (forkScope.isCancelled) throw t
+                    } finally {
+                        completion.complete(Unit)
+                    }
+                }
+                return object : StructuredTask {
+                    override fun join() {
+                        completion.get()
+                    }
+
+                    override fun cancel() {
+                        val current = threadOrCancelled.get()
+                        if (current is Thread) {
+                            current.interrupt()
+                        } else if (!threadOrCancelled.compareAndSet(null, CancelledBeforeStarted)) {
+                            cancel()
+                        }
+                    }
+                }
+            }
+
+            override fun <T> async(block: JoroutineScope.() -> T): DeferredTask<T> {
+                val deferred = CompletableFuture<T>()
+                val childTask = launch {
+                    try {
+                        deferred.complete(block())
+                    } catch (t: Throwable) {
+                        deferred.completeExceptionally(t)
+                        throw t
+                    }
+                }
+                return object : DeferredTask<T> {
+                    override fun join() {
+                        childTask.join()
+                    }
+
+                    override fun cancel() {
+                        childTask.cancel()
+                        deferred.cancel(/* mayInterruptIfRunning = */ true)
+                    }
+
+                    override fun await(): T = deferred.get()
+                }
+            }
+        }).also { forkScope.join() }
+    }
+
+fun sleep(millis: Long) {
+    try {
+        Thread.sleep(millis)
+    } catch (e: InterruptedException) {
+        Thread.currentThread().interrupt()
+        throw e
+    }
+}
 
 fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouAreUsingResourceFunctionCorrectly): Resource<T> = object : Resource<T> {
     override fun use(consumer: Resource.ResourceConsumer<T>) {
@@ -98,84 +168,7 @@ open class ProofYouAreUsingResourceFunctionCorrectly private constructor() {
     internal object Instance: ProofYouAreUsingResourceFunctionCorrectly()
 }
 
-private val CancelledBeforeStarted = Object()
-
-private fun <T> joroutineScopeInternal(
-    forkScope: StructuredTaskScope<in Any, in Any>,
-    block: (JoroutineScope) -> T
-): T = try {
-    block(object : JoroutineScope {
-        override fun launch(block: JoroutineScope.() -> Unit): StructuredTask {
-            val completion = CompletableFuture<Unit>()
-            val threadOrCancelled = AtomicReference<Any?>(null)
-            forkScope.fork<Unit> {
-                val ownerThread = Thread.currentThread()
-                // Try to set the thread; if already cancelled, interrupt immediately
-                if (!threadOrCancelled.compareAndSet(null, ownerThread)) {
-                    ownerThread.interrupt()
-                    return@fork
-                }
-                val childForkScope =
-                    StructuredTaskScope.open<Any?, Any?>(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow())
-                try {
-                    joroutineScopeInternal(childForkScope) { scope ->
-                        scope.block()
-                    }
-                    completion.complete(Unit)
-                } catch (e: Throwable) {
-                    completion.completeExceptionally(e)
-                    throw e
-                } finally {
-                    try {
-                        childForkScope.close()
-                    } catch (e: IllegalStateException) {
-                    }
-                }
-            }
-            return object : StructuredTask {
-                override fun join() {
-                    completion.get()
-                }
-
-                override fun close() {
-                    val current = threadOrCancelled.getAndSet(CancelledBeforeStarted)
-                    if (current is Thread) {
-                        current.interrupt()
-                    }
-                }
-            }
-        }
-
-        override fun <T> async(block: JoroutineScope.() -> T): DeferredTask<T> {
-            val deferred = CompletableFuture<T>()
-            val childTask = launch {
-                deferred.complete(block())
-            }
-            return object : DeferredTask<T> {
-                override fun join() {
-                    childTask.join()
-                }
-
-                override fun close() {
-                    childTask.close()
-                    deferred.cancel(/* mayInterruptIfRunning = */ true)
-                }
-
-                override fun await(): T = deferred.get()
-            }
-        }
-    })
-} finally {
-    if (Thread.currentThread().isInterrupted) {
-        try {
-            forkScope.close()
-        } catch (e: IllegalStateException) {
-        }
-    } else {
-        forkScope.join()
-        forkScope.close()
-    }
-}
+private val CancelledBeforeStarted = object {}
 
 private val StopSignal = object {}
 private val NullSignal = object {}
