@@ -58,6 +58,11 @@ fun <T> withTimeout(timeoutMillis: Long, block: JoroutineScope.() -> T): T = jor
     block,
 )
 
+fun awaitInterruption(): Nothing {
+    sleep(Long.MAX_VALUE)
+    throw AssertionError("Should never be reached")
+}
+
 fun <T> joroutineScope(block: JoroutineScope.() -> T): T =
     joroutineScopeInternal(StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow()), block)
 
