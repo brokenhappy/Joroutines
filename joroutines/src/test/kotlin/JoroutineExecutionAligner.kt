@@ -1,14 +1,14 @@
 package com.woutwerkman
 
-import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.test.runTest
+import StructuredTask
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.fail
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * A utility to align concurrent execution. Used to prevent race conditions in tests regarding concurrent behavior.
@@ -19,97 +19,158 @@ import kotlin.time.Duration.Companion.minutes
  *   - [block] throws an exception (including the [timeout] exception).
  * Then an assertion is raised that includes the state of all alignments (and the optional exception as a cause)
  *
- * See [ExecutionAlignerTest] for behavior details.
+ * See ExecutionAlignerTest for behavior details.
  */
-internal suspend fun withExecutionAlignment(timeout: Duration = 1.minutes, block: suspend ExecutionAligner.() -> Unit) {
-    // TODO: Once contexts are available, make ExecutionAligner not conform to CoroutineScope
-    // TODO: Then make CoroutineScope receiver, and ExecutionAligner the context.
+internal fun withExecutionAlignment(timeout: Duration = 1.seconds, block: ExecutionAligner.() -> Unit) {
     withExecutionAlignmentImpl(timeout, block)
 }
 
-internal interface ExecutionAligner : CoroutineScope {
+internal interface ExecutionAligner {
     /**
      * Either it:
-     *  - Releases the other coroutines that are waiting for `align([key])`.
+     *  - Releases the other threads that are waiting for `align([key])`.
      *  - Or waits until `align([key])` has been called [numberOfAlignmentsToWaitFor] times.
      *
      * @param requesterName This is the name shown when the test fails.
      *                      This helps the person debugging to know which code has been reached, and which hasn't.
      */
-    suspend fun align(key: String, numberOfAlignmentsToWaitFor: Int = 2, requesterName: String? = null)
-    /**
-     * Used for aligning canceled code paths.
-     * Is still canceled if the whole execution alignment block is canceled
-     */
-    suspend fun alignNonCancellable(name: String, numberOfAlignmentsToWaitFor: Int = 2, requesterName: String? = null)
+    fun align(key: String, numberOfAlignmentsToWaitFor: Int = 2, requesterName: String? = null)
+
+    fun launch(block: ExecutionAligner.() -> Unit): StructuredTask
 }
 
-internal suspend fun withControlAndSubjectExecutionAlignment(
-    subject: suspend ExecutionAligner.() -> Unit,
-    control: suspend ExecutionAligner.() -> Unit,
+internal fun withControlAndSubjectExecutionAlignment(
+    subject: ExecutionAligner.() -> Unit,
+    control: ExecutionAligner.() -> Unit,
 ) {
     withExecutionAlignment {
-        coroutineScope {
-            val job = launch {
-                withRequesterNamePrefix("Subject").subject()
-            }
-            withRequesterNamePrefix("Control").control()
-            job.cancel()
+        val job = launch {
+            withRequesterNamePrefix("Subject").subject()
         }
+        withRequesterNamePrefix("Control").control()
+        job.cancel()
     }
 }
 
-private suspend fun withExecutionAlignmentImpl(timeout: Duration, block: suspend ExecutionAligner.() -> Unit) {
+private fun withExecutionAlignmentImpl(timeout: Duration, block: ExecutionAligner.() -> Unit) {
     class Aligner(
-        val requestedAlignments: MutableStateFlow<List<String>>,
+        val requestedAlignments: AtomicReference<List<String>>,
         val numberOfAlignmentsToWaitFor: Int,
+        val countdown: java.util.concurrent.CountDownLatch,
     )
-    fun Aligner.isAligned(): Boolean = requestedAlignments.value.size == numberOfAlignmentsToWaitFor
-    suspend fun Aligner.waitUntilAligned() {
-        requestedAlignments.first { it.size == numberOfAlignmentsToWaitFor }
+    fun Aligner.isAligned(): Boolean = requestedAlignments.get().size == numberOfAlignmentsToWaitFor
+    fun Aligner.waitUntilAligned() {
+        countdown.await()
     }
 
     val aligners = ConcurrentHashMap<String, Aligner>()
     var exception: Throwable? = null
-    try {
-        withTimeout(timeout) {
-            object : ExecutionAligner, CoroutineScope by this {
-                override suspend fun align(key: String, numberOfAlignmentsToWaitFor: Int, requesterName: String?) {
-                    val aligner = aligners.getOrPut(key) { Aligner(MutableStateFlow(emptyList()), numberOfAlignmentsToWaitFor) }
-                    if(aligner.numberOfAlignmentsToWaitFor != numberOfAlignmentsToWaitFor) {
-                        error(
-                            "numberOfAlignmentsToWaitFor should always be set to the same value\n" +
-                                "But for \"$key\" it was set to both " +
-                                "${aligner.numberOfAlignmentsToWaitFor}" +
-                                "as well as $numberOfAlignmentsToWaitFor"
-                        )
-                    }
-                    coroutineScope {
-                        val nextValue = aligner.requestedAlignments.updateAndGet {
-                            ensureActive()
-                            it + (requesterName ?: "Unknown requester")
-                        }
-                        assert(nextValue.size <= numberOfAlignmentsToWaitFor) {
-                            "\"$key\" is only expected to be aligned $numberOfAlignmentsToWaitFor times, but got 1 more!"
-                        }
-                        aligner.waitUntilAligned()
-                    }
+    val runningThreads = ConcurrentHashMap.newKeySet<Thread>()
+    val childExceptions = ConcurrentHashMap.newKeySet<Throwable>()
+    val completionLatches = ConcurrentHashMap.newKeySet<java.util.concurrent.CountDownLatch>()
+
+    val executionAligner = object : ExecutionAligner {
+        val self = this
+        override fun launch(block: ExecutionAligner.() -> Unit): StructuredTask {
+            val completionLatch = java.util.concurrent.CountDownLatch(1)
+            completionLatches.add(completionLatch)
+            val thread = Thread.startVirtualThread {
+                runningThreads.add(Thread.currentThread())
+                try {
+                    self.block()
+                } catch (e: InterruptedException) {
+                    // Expected on cancellation, don't record
+                } catch (t: Throwable) {
+                    childExceptions.add(t)
+                } finally {
+                    runningThreads.remove(Thread.currentThread())
+                    completionLatch.countDown()
+                }
+            }
+            return object : StructuredTask {
+                override fun join() {
+                    completionLatch.await()
                 }
 
-                override suspend fun alignNonCancellable(name: String, numberOfAlignmentsToWaitFor: Int, requesterName: String?) {
-                    withContext(NonCancellable) {
-                        this@withTimeout.launch {
-                            align(name, numberOfAlignmentsToWaitFor, requesterName)
-                        }.join()
-                    }
-                    this@withTimeout.ensureActive()
+                override fun cancel() {
+                    thread.interrupt()
                 }
-            }.block()
+            }
         }
-    } catch (t: Throwable) {
-        if (t !is TimeoutCancellationException && t is CancellationException) throw t
-        exception = t
+
+        override fun align(key: String, numberOfAlignmentsToWaitFor: Int, requesterName: String?) {
+            val aligner = aligners.getOrPut(key) {
+                Aligner(
+                    AtomicReference(emptyList()),
+                    numberOfAlignmentsToWaitFor,
+                    java.util.concurrent.CountDownLatch(numberOfAlignmentsToWaitFor)
+                )
+            }
+            if (aligner.numberOfAlignmentsToWaitFor != numberOfAlignmentsToWaitFor) {
+                error(
+                    "numberOfAlignmentsToWaitFor should always be set to the same value\n" +
+                        "But for \"$key\" it was set to both " +
+                        "${aligner.numberOfAlignmentsToWaitFor}" +
+                        "as well as $numberOfAlignmentsToWaitFor"
+                )
+            }
+
+            var nextValue: List<String>? = null
+            while (nextValue == null) {
+                if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                val current = aligner.requestedAlignments.get()
+                val updated = current + (requesterName ?: "Unknown requester")
+                if (aligner.requestedAlignments.compareAndSet(current, updated)) {
+                    nextValue = updated
+                }
+            }
+
+            if (nextValue.size > numberOfAlignmentsToWaitFor) {
+                error("\"$key\" is only expected to be aligned $numberOfAlignmentsToWaitFor times, but got 1 more!")
+            }
+
+            aligner.countdown.countDown()
+            aligner.waitUntilAligned()
+        }
     }
+
+    // Timeout watchdog
+    val timeoutMillis = timeout.inWholeMilliseconds
+    val timedOut = AtomicReference(false)
+    val mainThread = Thread.currentThread()
+    val watchdog = Thread.startVirtualThread {
+        try {
+            Thread.sleep(timeoutMillis)
+            timedOut.set(true)
+            // Interrupt all running threads including main
+            mainThread.interrupt()
+            runningThreads.forEach { it.interrupt() }
+            // Release all waiting latches
+            aligners.values.forEach { aligner ->
+                while (aligner.countdown.count > 0) {
+                    aligner.countdown.countDown()
+                }
+            }
+        } catch (_: InterruptedException) {
+            // Watchdog was cancelled because block completed in time
+        }
+    }
+
+    try {
+        executionAligner.block()
+        // Wait for all child tasks to complete
+        completionLatches.forEach { it.await() }
+        // Check for child exceptions
+        childExceptions.firstOrNull()?.let { throw it }
+    } catch (t: Throwable) {
+        if (t is InterruptedException && !timedOut.get()) throw t
+        exception = t
+    } finally {
+        watchdog.interrupt()
+        // Ensure all threads are interrupted on exit
+        runningThreads.forEach { it.interrupt() }
+    }
+
     aligners
         .entries
         .partition { (_, aligner) -> aligner.isAligned() }
@@ -122,9 +183,9 @@ private suspend fun withExecutionAlignmentImpl(timeout: Duration, block: suspend
                 "**This was the state of the alignments after the test**" +
                     unaligned.joinToString("") { (key, aligner) ->
                         "\n  - Alignment by key \"$key\" was requested " +
-                            aligner.requestedAlignments.value.size + " out of the expected " +
+                            aligner.requestedAlignments.get().size + " out of the expected " +
                             aligner.numberOfAlignmentsToWaitFor + " times by:" +
-                            aligner.requestedAlignments.value.sorted().joinToString("") { requesterName ->
+                            aligner.requestedAlignments.get().sorted().joinToString("") { requesterName ->
                                 "\n    - $requesterName"
                             }
                     } + aligned.joinToString("") { (key, _) ->
@@ -136,8 +197,12 @@ private suspend fun withExecutionAlignmentImpl(timeout: Duration, block: suspend
 }
 
 private fun ExecutionAligner.withRequesterNamePrefix(prefix: String): ExecutionAligner =
-    object: ExecutionAligner by this {
-        override suspend fun align(
+    object: ExecutionAligner {
+        override fun launch(block: ExecutionAligner.() -> Unit): StructuredTask {
+            return this@withRequesterNamePrefix.launch(block)
+        }
+
+        override fun align(
             key: String,
             numberOfAlignmentsToWaitFor: Int,
             requesterName: String?,
@@ -148,7 +213,7 @@ private fun ExecutionAligner.withRequesterNamePrefix(prefix: String): ExecutionA
 
 class ExecutionAlignerTest {
     @Test
-    fun `unaligned key will report an error`() = runTest {
+    fun `unaligned key will report an error`() {
         assertFailsSaying("""
             **This was the state of the alignments after the test**
               - Alignment by key "foo" was requested 1 out of the expected 2 times by:
@@ -161,7 +226,7 @@ class ExecutionAlignerTest {
     }
 
     @Test
-    fun `alignment state is shown if an error was thrown and alignments have been made`() = runTest {
+    fun `alignment state is shown if an error was thrown and alignments have been made`() {
         assertFailsSaying("""
             **This was the state of the alignments after the test**
               - Execution by key "foo" was successfully aligned!
@@ -177,7 +242,7 @@ class ExecutionAlignerTest {
     }
 
     @Test
-    fun `unaligned key will report an error using it's requester name`() = runTest {
+    fun `unaligned key will report an error using its requester name`() {
         assertFailsSaying("""
             **This was the state of the alignments after the test**
               - Alignment by key "foo" was requested 1 out of the expected 2 times by:
@@ -190,9 +255,9 @@ class ExecutionAlignerTest {
     }
 
     @Test
-    fun `if no alignments are made, but an exception is thrown, we show both the empty state with the exception as cause`() = runTest {
+    fun `if no alignments are made, but an exception is thrown, we show both the empty state with the exception as cause`() {
         val expectedExceptionCause = ExceptionUsedForTest()
-        val actualException = this@ExecutionAlignerTest.runCatching {
+        val actualException = runCatching {
             withExecutionAlignment { throw expectedExceptionCause }
         }.assertThrew<AssertionError>()
 
@@ -201,7 +266,7 @@ class ExecutionAlignerTest {
     }
 
     @Test
-    fun `requester name prefix prefixes an existing name with colon`() = runTest {
+    fun `requester name prefix prefixes an existing name with colon`() {
         assertFailsSaying("""
             **This was the state of the alignments after the test**
               - Alignment by key "bar" was requested 1 out of the expected 2 times by:
@@ -221,7 +286,7 @@ class ExecutionAlignerTest {
     }
 
     @Test
-    fun `requester name prefix prefixes does not add colon for default name`() = runTest {
+    fun `requester name prefix does not add colon for default name`() {
         assertFailsSaying("""
             **This was the state of the alignments after the test**
               - Alignment by key "foo" was requested 1 out of the expected 2 times by:
@@ -234,7 +299,7 @@ class ExecutionAlignerTest {
     }
 
     @Test
-    fun `keys are case sensitive`() = runTest {
+    fun `keys are case sensitive`() {
         runCatching {
             withExecutionAlignment {
                 launch {
@@ -242,11 +307,11 @@ class ExecutionAlignerTest {
                 }
                 align("a")
             }
-        }.rethrowingCancellation().assertThrew<AssertionError>()
+        }.assertThrew<AssertionError>()
     }
 
     @Test
-    fun `A key must not be aligned more than numberOfAlignmentsToWaitFor times`() = runTest {
+    fun `A key must not be aligned more than numberOfAlignmentsToWaitFor times`() {
         assertFailsSaying("""
             **This was the state of the alignments after the test**
               - Alignment by key "foo" was requested 3 out of the expected 2 times by:
@@ -263,68 +328,7 @@ class ExecutionAlignerTest {
     }
 
     @Test
-    fun `regular align does not work during cancellation but alignNonCancellable does`() = runTest {
-        assertFailsSaying("""
-            **This was the state of the alignments after the test**
-              - Alignment by key "Canceled" was requested 1 out of the expected 2 times by:
-                - Unknown requester
-              - Execution by key "Launch started" was successfully aligned!
-        """.trimIndent()) {
-            withExecutionAlignment {
-                launch {
-                    align("Launch started")
-                    try {
-                        awaitCancellation()
-                    } finally {
-                        align("Canceled")
-                    }
-                }.also { align("Launch started") }
-                    .cancel()
-
-                align("Canceled")
-            }
-        }
-
-        withExecutionAlignment {
-            launch {
-                align("Launch started")
-                try {
-                    awaitCancellation()
-                } finally {
-                    alignNonCancellable("Canceled")
-                }
-            }.also { align("Launch started") }
-                .cancel()
-
-            align("Canceled")
-        }
-    }
-
-    @Test
-    fun `alignNonCancellable WILL get canceled when whole block gets cancelled`() = runTest {
-        val expectedReason = "Woah!!!!!#@#$"
-        withExecutionAlignment {
-            val outerAligner = this
-            launch {
-                withExecutionAlignment {
-                    outerAligner.align("Inner aligner ready to be canceled")
-                    try {
-                        awaitCancellation()
-                    } finally {
-                        val actualCancellationException = runCatching { alignNonCancellable("Canceled") }
-                            .assertThrew<CancellationException>()
-                        if (expectedReason != actualCancellationException.message) {
-                            fail("Incorrect reason to cancel!", actualCancellationException)
-                        }
-                    }
-                }
-            }.also { align("Inner aligner ready to be canceled") }
-                .cancel(CancellationException(expectedReason))
-        }
-    }
-
-    @Test
-    fun `aligned key will pass`() = runTest {
+    fun `aligned key will pass`() {
         withExecutionAlignment {
             launch { align("foo") }
             align("foo")
@@ -332,7 +336,7 @@ class ExecutionAlignerTest {
     }
 
     @Test
-    fun `aligned key will pass with 4 alignments`() = runTest {
+    fun `aligned key will pass with 4 alignments`() {
         withExecutionAlignment {
             launch { align("foo", numberOfAlignmentsToWaitFor = 4) }
             launch { align("foo", numberOfAlignmentsToWaitFor = 4) }
@@ -342,28 +346,32 @@ class ExecutionAlignerTest {
     }
 
     @Test
-    fun `timeout will report state`() = runTest {
+    fun `timeout will report state`() {
         assertFailsSaying("""
             **This was the state of the alignments after the test**
               - Alignment by key "foo" was requested 1 out of the expected 2 times by:
                 - Unknown requester
         """.trimIndent()) {
-            withExecutionAlignment {
+            withExecutionAlignment(timeout = 100.milliseconds) {
                 launch { align("foo") }
-                awaitCancellation()
+                // Block forever - timeout will kick in
+                Thread.sleep(Long.MAX_VALUE)
             }
         }
     }
 
     @Test
-    fun `it's a programmer error if multiple keys are attempting to align with different numberOfAlignmentsToWaitFor`() = runTest {
+    fun `it's a programmer error if multiple keys are attempting to align with different numberOfAlignmentsToWaitFor`() {
         withExecutionAlignment {
-            val errors = MutableStateFlow(listOf<Throwable>())
+            val errors = AtomicReference(listOf<Throwable>())
             launch {
                 runCatching { align("foo", numberOfAlignmentsToWaitFor = 2) }
-                    .rethrowingCancellation()
                     .onFailure { error ->
-                        errors.update { it + error }
+                        var current: List<Throwable>
+                        do {
+                            current = errors.get()
+                        } while (!errors.compareAndSet(current, current + error))
+
                         launch { align("foo") }
                         align("foo") /* Finish alignment with the other side */
                     }
@@ -371,16 +379,18 @@ class ExecutionAlignerTest {
             }
             launch {
                 runCatching { align("foo", numberOfAlignmentsToWaitFor = 3) }
-                    .rethrowingCancellation()
                     .onFailure { error ->
-                        errors.update { it + error }
+                        var current: List<Throwable>
+                        do {
+                            current = errors.get()
+                        } while (!errors.compareAndSet(current, current + error))
                         align("foo") /* Finish alignment with the other side */
                     }
                 align("Both launched tasks are done", numberOfAlignmentsToWaitFor = 3)
             }
             align("Both launched tasks are done", numberOfAlignmentsToWaitFor = 3)
 
-            val error = errors.value.singleOrNull() ?: fail("Neither one of the sides threw an error")
+            val error = errors.get().singleOrNull() ?: fail("Neither one of the sides threw an error")
             assert(error is IllegalStateException) {
                 "Error should have indicated a programmer error, instead it was $error"
             }
@@ -399,14 +409,11 @@ class ExecutionAlignerTest {
         fold(
             onSuccess = { fail("Test should throw ${T::class.simpleName}, but instead it succeeded returning: $it") },
             onFailure = { throwable ->
-                if (throwable !is T) fail("Should have thrown Assertion errors, instead threw:", throwable)
+                if (throwable !is T) fail("Should have thrown ${T::class.simpleName}, instead threw:", throwable)
                 return throwable
             },
         )
     }
 
     private class ExceptionUsedForTest : Throwable(null, null, true, false)
-
-    private fun <T: Result<Any?>> T.rethrowingCancellation(): T =
-        this.also { onFailure { if (it is CancellationException) throw it } }
 }
