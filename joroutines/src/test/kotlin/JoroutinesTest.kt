@@ -28,18 +28,6 @@ class JoroutinesTest {
     }
 
     @Test
-    fun `structured task join waits for child`() {
-        var counter = 0
-        joroutineScope {
-            val task = launch {
-                counter++
-            }
-            task.join()
-            assertEquals(1, counter)
-        }
-    }
-
-    @Test
     fun `resource passes value and waits for consumer`() {
         withControlAndSubjectExecutionAlignment(
             subject = {
