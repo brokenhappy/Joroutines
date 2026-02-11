@@ -61,6 +61,13 @@ internal fun withControlAndSubjectExecutionAlignment(
     }
 }
 
+/**
+ * Hooooolyyy, AI butchered the shit out of this implementation... But tests pass...
+ * I need this so that I can write better tests around the primitives I'm designing.
+ * Once the primitives behave more like I want to, I'll fix this embarrassing mess.
+ *
+ * If it's stupid but it works... It aint stupd right? So let's not judge Claude Code too harshly! :)
+ */
 private fun withExecutionAlignmentImpl(timeout: Duration, block: ExecutionAligner.() -> Unit) {
     class Aligner(
         val requestedAlignments: AtomicReference<List<String>>,
