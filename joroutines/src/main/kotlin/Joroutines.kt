@@ -35,7 +35,7 @@ interface Resource<out T> {
 
 interface ResourcePasser<T>: JoroutineScope {
     /** Passes the resource produced by a producer to a resource consumer */
-    fun pass(resource: T): ProofYouAreUsingResourceFunctionCorrectly
+    fun pass(resource: T): ProofYouCalledPass
 }
 
 interface JoroutineScope {
@@ -143,7 +143,7 @@ fun sleep(millis: Long) {
     }
 }
 
-fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouAreUsingResourceFunctionCorrectly): Resource<T> = object : Resource<T> {
+fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouCalledPass): Resource<T> = object : Resource<T> {
     override fun use(consumer: Resource.ResourceConsumer<T>) {
         var consumerException: Throwable? = null
         try {
@@ -154,10 +154,17 @@ fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouAreUsingResou
                     val childScope = this
                     try {
                         resourceProducer(object : ResourcePasser<T>, JoroutineScope by childScope {
-                            override fun pass(resource: T): ProofYouAreUsingResourceFunctionCorrectly {
+                            override fun pass(resource: T): ProofYouCalledPass {
+                                if (passFuture.isDone) throw IllegalStateException("""
+                                    Resources must emit only once.
+                                    Once you have passed:
+                                    $passFuture.get()
+                                    And now you are trying to pass:
+                                    $resource
+                                """.trimIndent())
                                 passFuture.complete(resource)
                                 finishFuture.get()
-                                return ProofYouAreUsingResourceFunctionCorrectly.Instance
+                                return ProofYouCalledPass.Instance
                             }
                         })
                     } catch (e: Throwable) {
@@ -182,8 +189,8 @@ fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouAreUsingResou
     }
 }
 
-open class ProofYouAreUsingResourceFunctionCorrectly private constructor() {
-    internal object Instance: ProofYouAreUsingResourceFunctionCorrectly()
+open class ProofYouCalledPass private constructor() {
+    internal object Instance: ProofYouCalledPass()
 }
 
 private val CancelledBeforeStarted = object {}
