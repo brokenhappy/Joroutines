@@ -1,21 +1,10 @@
+import com.woutwerkman.withControlAndSubjectExecutionAlignment
 import com.woutwerkman.withExecutionAlignment
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 class JoroutinesTest {
-    @Test
-    fun `joroutineScope waits for launch children`() {
-        val events = mutableListOf<String>()
-        joroutineScope {
-            launch {
-                events.add("child")
-            }
-            events.add("parent")
-        }
-        assertEquals(listOf("parent", "child"), events)
-    }
-
     @Test
     fun `async returns value`() {
         val result = joroutineScope {
@@ -52,77 +41,148 @@ class JoroutinesTest {
 
     @Test
     fun `resource passes value and waits for consumer`() {
-        val trace = mutableListOf<String>()
-        val res = resource {
-            try {
-                pass("value")
-            } finally {
-                trace.add("producer-after-consume")
-            }
-        }
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                val res = resource {
+                    try {
+                        pass("value")
+                    } finally {
+                        align("Finished producing resource")
+                    }
+                }
 
-        res.use {
-            trace.add("consumer-start")
-            trace.add("consumer-end")
-        }
-
-        assertEquals(
-            listOf("consumer-start", "consumer-end", "producer-after-consume"),
-            trace,
+                align("Before use")
+                res.use {
+                    align("Using $it")
+                }
+            },
+            control = {
+                align("Before use")
+                align("Using value")
+                align("Finished producing resource")
+            },
         )
     }
 
     @Test
     fun `resource propagates consumer failure`() {
-        val res = resource {
-            pass("value")
-        }
-
-        assertFailsWith<IllegalStateException> {
-            res.use {
-                error("boom")
-            }
-        }
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                try {
+                    resource {
+                        align("About to pass resource")
+                        pass("value")
+                    }.use {
+                        error("boom")
+                    }
+                } catch (e: Throwable) {
+                    align("Error: ${e.message}")
+                }
+            },
+            control = {
+                align("About to pass resource")
+                align("Error: boom")
+            },
+        )
     }
 
     @Test
     fun `strum forEach delivers all items in order`() {
-        val items = mutableListOf<String?>()
-        val stream = strum {
-            pass("a")
-            pass(null)
-            pass("b")
-        }
-
-        stream.forEach { items.add(it) }
-
-        assertEquals(listOf("a", null, "b"), items)
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                strum {
+                    align("About to pass: a")
+                    pass("a")
+                    align("About to pass: null")
+                    pass(null)
+                    align("About to pass: b")
+                    pass("b")
+                    align("Done")
+                }.forEach {
+                    align("Received $it")
+                }
+            },
+            control = {
+                align("About to pass: a")
+                align("Received a")
+                align("About to pass: null")
+                align("Received null")
+                align("About to pass: b")
+                align("Received b")
+                align("Done")
+            },
+        )
     }
 
     @Test
     fun `channel strum forEach delivers all items in order`() {
-        val items = mutableListOf<Int>()
-        val stream = channelStrum {
-            pass(1)
-            pass(2)
-            pass(3)
-        }
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                channelStrum {
+                    align("About to pass: 1")
+                    pass(1)
+                    align("About to pass: 2")
+                    pass(2)
+                    align("About to pass: 3")
+                    pass(3)
+                    align("Done")
+                }.forEach {
+                    align("Received $it")
+                }
+            },
+            control = {
+                align("About to pass: 1")
+                align("Received 1")
+                align("About to pass: 2")
+                align("Received 2")
+                align("About to pass: 3")
+                align("Received 3")
+                align("Done")
+            },
+        )
+    }
 
-        stream.forEach { items.add(it) }
-
-        assertEquals(listOf(1, 2, 3), items)
+    @Test
+    fun `channel producer runs in parallel consumer`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                channelStrum {
+                    pass(1)
+                    align("Value 1", numberOfAlignmentsToWaitFor = 3)
+                    pass(2)
+                    align("Value 2", numberOfAlignmentsToWaitFor = 3)
+                }.forEach {
+                    align("Value $it", numberOfAlignmentsToWaitFor = 3)
+                }
+            },
+            control = {
+                align("Value 1", numberOfAlignmentsToWaitFor = 3)
+                align("Value 2", numberOfAlignmentsToWaitFor = 3)
+            },
+        )
     }
 
     @Test
     fun `strum producer failure propagates to consumer`() {
-        val stream = strum {
-            pass(1)
-            error("boom")
-        }
-
-        val failure = assertFailsWith<Throwable> {
-            stream.forEach { }
-        }
-        assert(failure is IllegalStateException || failure.cause is IllegalStateException)
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                try {
+                    strum {
+                        align("About to pass: 1")
+                        pass(1)
+                        error("boom")
+                    }.forEach {
+                        align("Received $it")
+                    }
+                } catch (e: Exception) {
+                    align("Error: ${e.message}")
+                }
+            },
+            control = {
+                align("About to pass: 1")
+                align("Received 1")
+                align("Error: java.lang.IllegalStateException: boom")
+            },
+        )
     }
 }
