@@ -93,6 +93,37 @@ private fun withExecutionAlignmentImpl(timeout: Duration, block: ExecutionAligne
     val launchedThreadCount = java.util.concurrent.atomic.AtomicInteger(0) // Number of threads that have been launched
     val foreignThreads = ConcurrentHashMap.newKeySet<Thread>() // Threads calling align that weren't launched by us
 
+    // Track task hierarchy - each task knows its children
+    class TaskNode(
+        private val threadRef: AtomicReference<Thread>,
+        private val completionLatch: java.util.concurrent.CountDownLatch,
+        private val cancelledThreads: MutableSet<Thread>,
+    ) : StructuredTask {
+        val children: MutableSet<TaskNode> = ConcurrentHashMap.newKeySet()
+        @Volatile var isCancelled = false
+
+        override fun join() {
+            completionLatch.await()
+        }
+
+        override fun cancel() {
+            cancelWithChildren()
+        }
+
+        fun cancelWithChildren() {
+            isCancelled = true
+            threadRef.get()?.let {
+                cancelledThreads.add(it)
+                it.interrupt()
+            }
+            // Cancel all children recursively
+            children.forEach { it.cancelWithChildren() }
+        }
+    }
+
+    // Track current task context per thread - used to build parent-child relationships
+    val threadToTask = ConcurrentHashMap<Thread, TaskNode>()
+
     fun checkForHalt() {
         // If there are foreign threads (not launched by us) that have called align, we can't determine halt
         // because we don't know if they have more work to do
@@ -128,13 +159,30 @@ private fun withExecutionAlignmentImpl(timeout: Duration, block: ExecutionAligne
     val executionAligner = object : ExecutionAligner {
         val self = this
         override fun launch(block: ExecutionAligner.() -> Unit): StructuredTask {
+            val parentThread = Thread.currentThread()
+            val parentTask = threadToTask[parentThread]
             launchedThreadCount.incrementAndGet()
             val completionLatch = java.util.concurrent.CountDownLatch(1)
             completionLatches.add(completionLatch)
             val threadRef = AtomicReference<Thread>()
+
+            // Create the task object first so we can register it with the parent synchronously
+            val task = TaskNode(threadRef, completionLatch, cancelledThreads)
+
+            // Register as child of parent synchronously (before thread starts)
+            parentTask?.children?.add(task)
+
             val thread = Thread.startVirtualThread {
                 val currentThread = Thread.currentThread()
                 threadRef.set(currentThread)
+                // Check if cancelled before the thread started
+                if (task.isCancelled) {
+                    cancelledThreads.add(currentThread)
+                    completionLatch.countDown()
+                    launchedThreadCount.decrementAndGet()
+                    return@startVirtualThread
+                }
+                threadToTask[currentThread] = task
                 runningThreads.add(currentThread)
                 try {
                     self.block()
@@ -144,20 +192,13 @@ private fun withExecutionAlignmentImpl(timeout: Duration, block: ExecutionAligne
                     childExceptions.add(t)
                 } finally {
                     runningThreads.remove(currentThread)
-                    launchedThreadCount.decrementAndGet()
+                    threadToTask.remove(currentThread)
                     completionLatch.countDown()
+                    launchedThreadCount.decrementAndGet()
                 }
             }
-            return object : StructuredTask {
-                override fun join() {
-                    completionLatch.await()
-                }
 
-                override fun cancel() {
-                    threadRef.get()?.let { cancelledThreads.add(it) }
-                    thread.interrupt()
-                }
-            }
+            return task
         }
 
         override fun align(key: String, numberOfAlignmentsToWaitFor: Int, requesterName: String?) {
