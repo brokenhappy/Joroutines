@@ -16,7 +16,6 @@ class SimilaritiesWithCoroutinesTest {
         val joroutineEvents = mutableListOf<String>()
         joroutineScope {
             launch {
-                Thread.sleep(10)
                 joroutineEvents.add("child")
             }
             joroutineEvents.add("parent")
@@ -27,7 +26,6 @@ class SimilaritiesWithCoroutinesTest {
         runBlocking {
             coroutineScope {
                 launch {
-                    kotlinx.coroutines.delay(10)
                     coroutineEvents.add("child")
                 }
                 coroutineEvents.add("parent")

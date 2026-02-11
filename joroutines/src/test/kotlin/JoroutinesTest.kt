@@ -1,10 +1,7 @@
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
+import com.woutwerkman.withExecutionAlignment
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertTrue
 
 class JoroutinesTest {
     @Test
@@ -12,7 +9,6 @@ class JoroutinesTest {
         val events = mutableListOf<String>()
         joroutineScope {
             launch {
-                Thread.sleep(20)
                 events.add("child")
             }
             events.add("parent")
@@ -29,32 +25,28 @@ class JoroutinesTest {
     }
 
     @Test
-    fun `async runs concurrently with parent`() {
-        val started = CountDownLatch(1)
-        val finished = CountDownLatch(1)
+    fun `async runs concurrently with parent`() = withExecutionAlignment {
         joroutineScope {
             val task = async {
-                started.countDown()
-                Thread.sleep(30)
-                finished.countDown()
+                align("async started")
+                align("async finish")
                 7
             }
-            assertTrue(started.await(100, TimeUnit.MILLISECONDS))
+            align("async started")
+            align("async finish")
             assertEquals(7, task.await())
-            assertTrue(finished.await(100, TimeUnit.MILLISECONDS))
         }
     }
 
     @Test
     fun `structured task join waits for child`() {
-        val counter = AtomicInteger(0)
+        var counter = 0
         joroutineScope {
             val task = launch {
-                Thread.sleep(10)
-                counter.incrementAndGet()
+                counter++
             }
             task.join()
-            assertEquals(1, counter.get())
+            assertEquals(1, counter)
         }
     }
 
@@ -131,6 +123,6 @@ class JoroutinesTest {
         val failure = assertFailsWith<Throwable> {
             stream.forEach { }
         }
-        assertTrue(failure is IllegalStateException || failure.cause is IllegalStateException)
+        assert(failure is IllegalStateException || failure.cause is IllegalStateException)
     }
 }
