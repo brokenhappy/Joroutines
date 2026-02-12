@@ -165,7 +165,7 @@ class JoroutinesTest {
                         align("Received $it")
                     }
                 } catch (e: Exception) {
-                    align("Error: ${e.message}")
+                    align("Error: ${e.cause!!.message}")
                 }
             },
             control = {
@@ -384,8 +384,8 @@ class JoroutinesTest {
                 }
                 launch {
                     align("Both launched")
-                    joinFinished.set(true)
                     first.join()
+                    joinFinished.set(true)
                 }
             }
         }
