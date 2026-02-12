@@ -13,6 +13,7 @@ dependencies {
     testImplementation(kotlin("test"))
     testImplementation(libs.kotlinxCoroutines)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.jetbrains.lincheck)
 }
 
 application {
