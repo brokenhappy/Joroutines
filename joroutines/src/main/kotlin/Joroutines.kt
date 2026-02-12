@@ -245,17 +245,16 @@ private val StopSignal = object {}
 private val NullSignal = object {}
 
 private interface FusableStructuredStream<T> {
-    fun withNewCapacity(capacity: Int): Strum<T>
+    fun addCapacity(capacity: Int): Strum<T>
 }
 
 private class QueueBackedStructuredStream<T>(
     private val producer: StructuredStreamElementPasser<T>.() -> Unit,
     private val capacity: Int,
 ): Strum<T>, FusableStructuredStream<T> {
-    override fun withNewCapacity(capacity: Int): Strum<T> = when (capacity) {
-        0 -> RendezvousStructuredStream(producer)
-        this.capacity -> this
-        else -> QueueBackedStructuredStream(producer, capacity)
+    override fun addCapacity(capacity: Int): Strum<T> = when (capacity) {
+        0 -> this
+        else -> QueueBackedStructuredStream(producer, this.capacity + capacity)
     }
 
     override fun forEach(consumer: Strum.StructuredStreamConsumer<T>) {
@@ -275,7 +274,7 @@ private class QueueBackedStructuredStream<T>(
 private class RendezvousStructuredStream<T>(
     private val producer: StructuredStreamElementPasser<T>.() -> Unit,
 ): Strum<T>, FusableStructuredStream<T> {
-    override fun withNewCapacity(capacity: Int): Strum<T> =
+    override fun addCapacity(capacity: Int): Strum<T> =
         if (capacity == 0) this else QueueBackedStructuredStream(producer, capacity)
 
     override fun forEach(consumer: Strum.StructuredStreamConsumer<T>) {
