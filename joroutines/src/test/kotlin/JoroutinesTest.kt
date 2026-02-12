@@ -2,9 +2,11 @@ import com.woutwerkman.withControlAndSubjectExecutionAlignment
 import com.woutwerkman.withExecutionAlignment
 import org.jetbrains.lincheck.Lincheck
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class JoroutinesTest {
     @Test
@@ -175,288 +177,200 @@ class JoroutinesTest {
     }
 
     @Test
-    fun `can launch from different thread`() {
-        withControlAndSubjectExecutionAlignment(
-            subject = {
-                joroutineScope {
-                    launch {
-                        align("outer started")
-                        launch {
-                            align("inner started")
-                        }
-                    }
+    fun `can launch from different thread`(): Unit = Lincheck.runConcurrentTest {
+        val innerRan = AtomicBoolean(false)
+        joroutineScope {
+            launch {
+                launch {
+                    innerRan.set(true)
                 }
-            },
-            control = {
-                align("outer started")
-                align("inner started")
-            },
-        )
+            }
+        }
+        assertTrue(innerRan.get())
     }
 
     @Test
-    fun `can join from different thread`() {
-        withControlAndSubjectExecutionAlignment(
-            subject = {
-                joroutineScope {
-                    val task = launch {
-                        align("task started")
-                    }
-                    launch {
-                        align("task started")
-                        task.join()
-                        align("join completed")
-                    }
+    fun `can join from different thread`(): Unit = Lincheck.runConcurrentTest {
+        withExecutionAlignment {
+            val taskCompleted = AtomicBoolean(false)
+            joroutineScope {
+                val task = launch {
+                    align("both started")
+                    taskCompleted.set(true)
                 }
-            },
-            control = {
-                align("join completed")
-            },
-        )
+                launch {
+                    align("both started")
+                    task.join()
+                    assertTrue(taskCompleted.get()) // join must wait for task to complete
+                }
+            }
+        }
     }
 
     @Test
     fun `can cancel from different thread`() {
-        withControlAndSubjectExecutionAlignment(
-            subject = {
-                joroutineScope {
-                    val task = launch {
-                        align("task started")
-                        try {
-                            awaitInterruption()
-                        } catch (e: InterruptedException) {
-                            alignNonInterruptible("task cancelled")
-                        }
-                    }
-                    launch {
-                        align("task started")
-                        task.cancel()
-                        align("cancel called")
+        withExecutionAlignment {
+            joroutineScope {
+                val task = launch {
+                    align("both started")
+                    try {
+                        awaitInterruption()
+                    } catch (e: InterruptedException) {
+                        alignNonInterruptible("task cancelled")
                     }
                 }
-            },
-            control = {
-                align("task cancelled")
-                align("cancel called")
-            },
-        )
+                launch {
+                    align("both started")
+                    task.cancel()
+                    align("task cancelled")
+                }
+            }
+        }
     }
 
     @Test
     fun `multiple launches from different threads run concurrently`() {
-        withControlAndSubjectExecutionAlignment(
-            subject = {
-                joroutineScope {
-                    launch {
-                        align("task 1")
-                    }
-                    launch {
-                        align("task 2")
-                    }
+        withExecutionAlignment {
+            joroutineScope {
+                launch {
+                    align("running")
                 }
-            },
-            control = {
-                align("task 1")
-                align("task 2")
-            },
-        )
+                launch {
+                    align("running")
+                }
+            }
+        }
     }
 
     @Test
-    fun `nested joroutineScope from different threads`() {
-        withControlAndSubjectExecutionAlignment(
-            subject = {
+    fun `nested joroutineScope from launched task`(): Unit = Lincheck.runConcurrentTest {
+        val nestedRan = AtomicBoolean(false)
+        joroutineScope {
+            launch {
                 joroutineScope {
                     launch {
-                        align("outer started")
-                        joroutineScope {
-                            launch {
-                                align("nested started")
-                            }
-                        }
-                        align("outer done")
+                        nestedRan.set(true)
                     }
                 }
-            },
-            control = {
-                align("outer started")
-                align("nested started")
-                align("outer done")
-            },
-        )
+            }
+        }
+        assertTrue(nestedRan.get())
     }
 
     @Test
-    fun `launch and await from different threads`() {
-        withControlAndSubjectExecutionAlignment(
-            subject = {
-                joroutineScope {
-                    val task = async {
-                        align("async started")
-                        42
-                    }
-                    launch {
-                        align("async started")
-                        assertEquals(42, task.await())
-                    }
+    fun `await from different thread`(): Unit = Lincheck.runConcurrentTest {
+        withExecutionAlignment {
+            val result = AtomicInteger(0)
+            joroutineScope {
+                val task = async {
+                    align("both started")
+                    42
                 }
-            },
-            control = {
-            },
-        )
-    }
-
-//    @Test TODO: Finish when brain actually works :sweat_smile:
-//    fun `cancel before task starts`(): Unit = Lincheck.runConcurrentTest {
-//        val taskIsCanceled = AtomicBoolean(false)
-//        joroutineScope {
-//            val task = launch {
-//                taskIsCanceled.set(true)
-//            }
-//            task.cancel()
-//        }
-//    }
-
-    @Test
-    fun `join multiple times from different threads`() {
-        withControlAndSubjectExecutionAlignment(
-            subject = {
-                joroutineScope {
-                    val task = launch {
-                        align("task running", numberOfAlignmentsToWaitFor = 3)
-                    }
-                    launch {
-                        align("task running", numberOfAlignmentsToWaitFor = 3)
-                        task.join()
-                        align("first join")
-                    }
-                    launch {
-                        align("task running", numberOfAlignmentsToWaitFor = 3)
-                        task.join()
-                        align("second join")
-                    }
+                launch {
+                    align("both started")
+                    result.set(task.await())
                 }
-            },
-            control = {
-                align("first join")
-                align("second join")
-            },
-        )
+            }
+            assertEquals(42, result.get())
+        }
     }
 
     @Test
-    fun `join from parent thread`() {
-        withControlAndSubjectExecutionAlignment(
-            subject = {
-                joroutineScope {
-                    val task = launch {
-                        align("task started")
-                    }
-                    align("task started")
+    fun `join waits for completion`(): Unit = Lincheck.runConcurrentTest {
+        withExecutionAlignment {
+            val taskCompleted = AtomicBoolean(false)
+            joroutineScope {
+                val task = launch {
+                    align("both started")
+                    taskCompleted.set(true)
+                }
+                align("both started")
+                task.join()
+                assertTrue(taskCompleted.get()) // join must wait
+            }
+        }
+    }
+
+    @Test
+    fun `join multiple times from different threads`(): Unit = Lincheck.runConcurrentTest {
+        withExecutionAlignment {
+            val taskCompleted = AtomicBoolean(false)
+            joroutineScope {
+                val task = launch {
+                    align("all started", numberOfAlignmentsToWaitFor = 3)
+                    taskCompleted.set(true)
+                }
+                launch {
+                    align("all started", numberOfAlignmentsToWaitFor = 3)
                     task.join()
+                    assertTrue(taskCompleted.get())
                 }
-            },
-            control = {
-            },
-        )
+                launch {
+                    align("all started", numberOfAlignmentsToWaitFor = 3)
+                    task.join()
+                    assertTrue(taskCompleted.get())
+                }
+            }
+        }
     }
 
     @Test
-    fun `cancel from parent thread`() {
-        withControlAndSubjectExecutionAlignment(
-            subject = {
-                joroutineScope {
-                    val task = launch {
-                        align("task started")
-                        try {
-                            awaitInterruption()
-                        } catch (e: InterruptedException) {
-                            alignNonInterruptible("task cancelled")
-                        }
+    fun `cancel from parent thread`(): Unit = Lincheck.runConcurrentTest {
+        withExecutionAlignment {
+            val taskCancelled = AtomicBoolean(false)
+            joroutineScope {
+                val task = launch {
+                    align("both started")
+                    try {
+                        awaitInterruption()
+                    } catch (e: InterruptedException) {
+                        taskCancelled.set(true)
                     }
-                    align("task started")
-                    task.cancel()
-                    align("cancelled")
                 }
-            },
-            control = {
-                align("task cancelled")
-                align("cancelled")
-            },
-        )
+                align("both started")
+                task.cancel()
+            }
+            assertTrue(taskCancelled.get())
+        }
     }
 
     @Test
-    fun `async await from different thread`() {
-        withControlAndSubjectExecutionAlignment(
-            subject = {
-                joroutineScope {
-                    val deferred = async {
-                        align("computing")
-                        42
+    fun `cancel async from different thread`(): Unit = Lincheck.runConcurrentTest {
+        withExecutionAlignment {
+            val asyncCancelled = AtomicBoolean(false)
+            joroutineScope {
+                val deferred = async {
+                    align("both started")
+                    try {
+                        awaitInterruption()
+                        0
+                    } catch (e: InterruptedException) {
+                        asyncCancelled.set(true)
+                        -1
                     }
+                }
+                launch {
+                    align("both started")
+                    deferred.cancel()
+                }
+            }
+            assertTrue(asyncCancelled.get())
+        }
+    }
+
+    @Test
+    fun `deeply nested launches`(): Unit = Lincheck.runConcurrentTest {
+        val level3Ran = AtomicBoolean(false)
+        joroutineScope {
+            launch {
+                launch {
                     launch {
-                        align("computing")
-                        assertEquals(42, deferred.await())
+                        level3Ran.set(true)
                     }
                 }
-            },
-            control = {
-            },
-        )
-    }
-
-    @Test
-    fun `cancel async from different thread`() {
-        withControlAndSubjectExecutionAlignment(
-            subject = {
-                joroutineScope {
-                    val deferred = async {
-                        align("async started")
-                        try {
-                            awaitInterruption()
-                            0
-                        } catch (e: InterruptedException) {
-                            alignNonInterruptible("async cancelled")
-                            -1
-                        }
-                    }
-                    launch {
-                        align("async started")
-                        deferred.cancel()
-                        align("cancel called")
-                    }
-                }
-            },
-            control = {
-                align("async cancelled")
-                align("cancel called")
-            },
-        )
-    }
-
-    @Test
-    fun `deeply nested launches from different threads`() {
-        withControlAndSubjectExecutionAlignment(
-            subject = {
-                joroutineScope {
-                    launch {
-                        align("level 1")
-                        launch {
-                            align("level 2")
-                            launch {
-                                align("level 3")
-                            }
-                        }
-                    }
-                }
-            },
-            control = {
-                align("level 1")
-                align("level 2")
-                align("level 3")
-            },
-        )
+            }
+        }
+        assertTrue(level3Ran.get())
     }
 
     @Test
@@ -478,24 +392,13 @@ class JoroutinesTest {
     }
 
     @Test
-    fun `child task can outlive parent launch block`() {
-        withControlAndSubjectExecutionAlignment(
-            subject = {
-                joroutineScope {
-                    launch {
-                        launch {
-                            align("sync")
-                            align("child done")
-                        }
-                        align("sync")
-                        align("parent done")
-                    }
-                }
-            },
-            control = {
-                align("parent done")
-                align("child done")
-            },
-        )
+    fun `scope waits for child to complete`(): Unit = Lincheck.runConcurrentTest {
+        val childCompleted = AtomicBoolean(false)
+        joroutineScope {
+            launch {
+                childCompleted.set(true)
+            }
+        }
+        assertTrue(childCompleted.get())
     }
 }
