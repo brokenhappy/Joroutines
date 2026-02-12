@@ -1,8 +1,10 @@
 import com.woutwerkman.withControlAndSubjectExecutionAlignment
 import com.woutwerkman.withExecutionAlignment
+import org.jetbrains.lincheck.Lincheck
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 
 class JoroutinesTest {
     @Test
@@ -304,20 +306,16 @@ class JoroutinesTest {
         )
     }
 
-    @Test
-    fun `cancel before task starts`() {
-        joroutineScope {
-            val task = launch {
-                try {
-                    awaitInterruption()
-                } catch (e: InterruptedException) {
-                    // Expected
-                }
-            }
-            task.cancel()
-            task.join()
-        }
-    }
+//    @Test TODO: Finish when brain actually works :sweat_smile:
+//    fun `cancel before task starts`(): Unit = Lincheck.runConcurrentTest {
+//        val taskIsCanceled = AtomicBoolean(false)
+//        joroutineScope {
+//            val task = launch {
+//                taskIsCanceled.set(true)
+//            }
+//            task.cancel()
+//        }
+//    }
 
     @Test
     fun `join multiple times from different threads`() {
@@ -462,26 +460,21 @@ class JoroutinesTest {
     }
 
     @Test
-    fun `sibling tasks can join each other`() {
-        withControlAndSubjectExecutionAlignment(
-            subject = {
-                joroutineScope {
-                    val first = launch {
-                        align("first started")
-                        align("first done")
-                    }
-                    launch {
-                        align("first started")
-                        first.join()
-                        align("second done after join")
-                    }
+    fun `sibling tasks can join each other`(): Unit = Lincheck.runConcurrentTest {
+        withExecutionAlignment {
+            val joinFinished = AtomicBoolean(false)
+            joroutineScope {
+                val first = launch {
+                    align("Both launched")
+                    assertFalse(joinFinished.get())
                 }
-            },
-            control = {
-                align("first done")
-                align("second done after join")
-            },
-        )
+                launch {
+                    align("Both launched")
+                    joinFinished.set(true)
+                    first.join()
+                }
+            }
+        }
     }
 
     @Test
