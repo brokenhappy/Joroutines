@@ -18,11 +18,9 @@ class JoroutinesTest {
         joroutineScope {
             val task = async {
                 align("async started")
-                align("async finish")
                 7
             }
             align("async started")
-            align("async finish")
             assertEquals(7, task.await())
         }
     }
@@ -170,6 +168,346 @@ class JoroutinesTest {
                 align("About to pass: 1")
                 align("Received 1")
                 align("Error: java.lang.IllegalStateException: boom")
+            },
+        )
+    }
+
+    @Test
+    fun `can launch from different thread`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                joroutineScope {
+                    launch {
+                        align("outer started")
+                        launch {
+                            align("inner started")
+                        }
+                    }
+                }
+            },
+            control = {
+                align("outer started")
+                align("inner started")
+            },
+        )
+    }
+
+    @Test
+    fun `can join from different thread`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                joroutineScope {
+                    val task = launch {
+                        align("task started")
+                        align("task done")
+                    }
+                    launch {
+                        align("task started")
+                        task.join()
+                        align("join completed")
+                    }
+                }
+            },
+            control = {
+                align("task done")
+                align("join completed")
+            },
+        )
+    }
+
+    @Test
+    fun `can cancel from different thread`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                joroutineScope {
+                    val task = launch {
+                        align("task started")
+                        try {
+                            awaitInterruption()
+                        } catch (e: InterruptedException) {
+                            alignNonInterruptible("task cancelled")
+                        }
+                    }
+                    launch {
+                        align("task started")
+                        task.cancel()
+                        align("cancel called")
+                    }
+                }
+            },
+            control = {
+                align("task cancelled")
+                align("cancel called")
+            },
+        )
+    }
+
+    @Test
+    fun `multiple launches from different threads run concurrently`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                joroutineScope {
+                    launch {
+                        align("task 1")
+                    }
+                    launch {
+                        align("task 2")
+                    }
+                }
+            },
+            control = {
+                align("task 1")
+                align("task 2")
+            },
+        )
+    }
+
+    @Test
+    fun `nested joroutineScope from different threads`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                joroutineScope {
+                    launch {
+                        align("outer started")
+                        joroutineScope {
+                            launch {
+                                align("nested started")
+                            }
+                        }
+                        align("outer done")
+                    }
+                }
+            },
+            control = {
+                align("outer started")
+                align("nested started")
+                align("outer done")
+            },
+        )
+    }
+
+    @Test
+    fun `launch and await from different threads`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                joroutineScope {
+                    val task = async {
+                        align("async started")
+                        42
+                    }
+                    launch {
+                        align("async started")
+                        val result = task.await()
+                        align("result: $result")
+                    }
+                }
+            },
+            control = {
+                align("result: 42")
+            },
+        )
+    }
+
+    @Test
+    fun `cancel before task starts`() {
+        joroutineScope {
+            val task = launch {
+                try {
+                    awaitInterruption()
+                } catch (e: InterruptedException) {
+                    // Expected
+                }
+            }
+            task.cancel()
+            task.join()
+        }
+    }
+
+    @Test
+    fun `join multiple times from different threads`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                joroutineScope {
+                    val task = launch {
+                        align("task running")
+                    }
+                    launch {
+                        align("task running")
+                        task.join()
+                        align("first join")
+                    }
+                    launch {
+                        task.join()
+                        align("second join")
+                    }
+                }
+            },
+            control = {
+                align("first join")
+                align("second join")
+            },
+        )
+    }
+
+    @Test
+    fun `join from parent thread`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                joroutineScope {
+                    val task = launch {
+                        align("task started")
+                    }
+                    align("task started")
+                    task.join()
+                    align("joined")
+                }
+            },
+            control = {
+                align("joined")
+            },
+        )
+    }
+
+    @Test
+    fun `cancel from parent thread`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                joroutineScope {
+                    val task = launch {
+                        align("task started")
+                        try {
+                            awaitInterruption()
+                        } catch (e: InterruptedException) {
+                            alignNonInterruptible("task cancelled")
+                        }
+                    }
+                    align("task started")
+                    task.cancel()
+                    align("cancelled")
+                }
+            },
+            control = {
+                align("task cancelled")
+                align("cancelled")
+            },
+        )
+    }
+
+    @Test
+    fun `async await from different thread`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                joroutineScope {
+                    val deferred = async {
+                        align("computing")
+                        42
+                    }
+                    launch {
+                        align("computing")
+                        align("result: ${deferred.await()}")
+                    }
+                }
+            },
+            control = {
+                align("result: 42")
+            },
+        )
+    }
+
+    @Test
+    fun `cancel async from different thread`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                joroutineScope {
+                    val deferred = async {
+                        align("async started")
+                        try {
+                            awaitInterruption()
+                            0
+                        } catch (e: InterruptedException) {
+                            alignNonInterruptible("async cancelled")
+                            -1
+                        }
+                    }
+                    launch {
+                        align("async started")
+                        deferred.cancel()
+                        align("cancel called")
+                    }
+                }
+            },
+            control = {
+                align("async cancelled")
+                align("cancel called")
+            },
+        )
+    }
+
+    @Test
+    fun `deeply nested launches from different threads`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                joroutineScope {
+                    launch {
+                        align("level 1")
+                        launch {
+                            align("level 2")
+                            launch {
+                                align("level 3")
+                            }
+                        }
+                    }
+                }
+            },
+            control = {
+                align("level 1")
+                align("level 2")
+                align("level 3")
+            },
+        )
+    }
+
+    @Test
+    fun `sibling tasks can join each other`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                joroutineScope {
+                    val first = launch {
+                        align("first started")
+                        align("first done")
+                    }
+                    launch {
+                        align("first started")
+                        first.join()
+                        align("second done after join")
+                    }
+                }
+            },
+            control = {
+                align("first done")
+                align("second done after join")
+            },
+        )
+    }
+
+    @Test
+    fun `child task can outlive parent launch block`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                joroutineScope {
+                    launch {
+                        launch {
+                            align("child started")
+                            align("child done")
+                        }
+                        align("child started")
+                        align("parent done")
+                    }
+                }
+            },
+            control = {
+                align("parent done")
+                align("child done")
             },
         )
     }
