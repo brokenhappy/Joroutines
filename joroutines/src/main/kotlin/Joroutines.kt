@@ -18,6 +18,22 @@ interface Strum<out T> {
     }
 
     fun forEach(consumer: StructuredStreamConsumer<T>)
+
+    /**
+     * Runs [consumer] for each element in the stream similar to [forEach].
+     */
+    fun forEachLatest(consumer: StructuredStreamConsumer<T>) {
+        joroutineScope {
+            var job: StructuredTask? = null
+            forEach {
+                job?.cancel()
+                job?.join()
+                job = launch {
+                    consumer.accept(it)
+                }
+            }
+        }
+    }
 }
 
 interface StructuredStreamElementPasser<T>: JoroutineScope {
