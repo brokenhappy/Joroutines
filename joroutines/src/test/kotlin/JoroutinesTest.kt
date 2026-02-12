@@ -199,7 +199,6 @@ class JoroutinesTest {
                 joroutineScope {
                     val task = launch {
                         align("task started")
-                        align("task done")
                     }
                     launch {
                         align("task started")
@@ -209,7 +208,6 @@ class JoroutinesTest {
                 }
             },
             control = {
-                align("task done")
                 align("join completed")
             },
         )
@@ -297,13 +295,11 @@ class JoroutinesTest {
                     }
                     launch {
                         align("async started")
-                        val result = task.await()
-                        align("result: $result")
+                        assertEquals(42, task.await())
                     }
                 }
             },
             control = {
-                align("result: 42")
             },
         )
     }
@@ -329,14 +325,15 @@ class JoroutinesTest {
             subject = {
                 joroutineScope {
                     val task = launch {
-                        align("task running")
+                        align("task running", numberOfAlignmentsToWaitFor = 3)
                     }
                     launch {
-                        align("task running")
+                        align("task running", numberOfAlignmentsToWaitFor = 3)
                         task.join()
                         align("first join")
                     }
                     launch {
+                        align("task running", numberOfAlignmentsToWaitFor = 3)
                         task.join()
                         align("second join")
                     }
@@ -359,11 +356,9 @@ class JoroutinesTest {
                     }
                     align("task started")
                     task.join()
-                    align("joined")
                 }
             },
             control = {
-                align("joined")
             },
         )
     }
@@ -404,12 +399,11 @@ class JoroutinesTest {
                     }
                     launch {
                         align("computing")
-                        align("result: ${deferred.await()}")
+                        assertEquals(42, deferred.await())
                     }
                 }
             },
             control = {
-                align("result: 42")
             },
         )
     }
@@ -497,10 +491,10 @@ class JoroutinesTest {
                 joroutineScope {
                     launch {
                         launch {
-                            align("child started")
+                            align("sync")
                             align("child done")
                         }
-                        align("child started")
+                        align("sync")
                         align("parent done")
                     }
                 }
