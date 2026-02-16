@@ -8,21 +8,18 @@ import java.util.concurrent.StructuredTaskScope
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.function.Consumer
 
 /**
  * Represents a STRUctured STReaM. A Stream, but it's compatible with structured concurrency.
  */
 interface Strum<out T> {
-    fun interface StructuredStreamConsumer<in T> {
-        fun accept(value: T)
-    }
-
-    fun forEach(consumer: StructuredStreamConsumer<T>)
+    fun forEach(consumer: Consumer<in T>)
 
     /**
      * Runs [consumer] for each element in the stream similar to [forEach].
      */
-    fun forEachLatest(consumer: StructuredStreamConsumer<T>) {
+    fun forEachLatest(consumer: Consumer<in T>) {
         joroutineScope {
             var job: StructuredTask? = null
             forEach {
@@ -45,11 +42,7 @@ fun <T> channelStrum(producer: StructuredStreamElementPasser<T>.() -> Unit): Str
     QueueBackedStructuredStream(producer, 0)
 
 interface Resource<out T> {
-    fun interface ResourceConsumer<in T> {
-        fun consume(value: T)
-    }
-
-    fun use(consumer: ResourceConsumer<T>)
+    fun use(consumer: Consumer<in T>)
 }
 
 interface ResourcePasser<T>: JoroutineScope {
@@ -190,7 +183,7 @@ fun sleep(millis: Long) {
 }
 
 fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouCalledPass): Resource<T> = object : Resource<T> {
-    override fun use(consumer: Resource.ResourceConsumer<T>) {
+    override fun use(consumer: Consumer<in T>) {
         var consumerException: Throwable? = null
         try {
             joroutineScope {
@@ -219,7 +212,7 @@ fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouCalledPass): 
                     }
                 }
                 try {
-                    consumer.consume(passFuture.get())
+                    consumer.accept(passFuture.get())
                     finishFuture.complete(Unit)
                 } catch (e: Throwable) {
                     consumerException = e
@@ -239,12 +232,15 @@ open class ProofYouCalledPass private constructor() {
     internal object Instance: ProofYouCalledPass()
 }
 
-private val CancelledBeforeStarted = object {}
+private class Symbol(private val name: String) {
+    override fun toString(): String = name
+}
 
-private val StopSignal = object {}
-private val NullSignal = object {}
+private val CancelledBeforeStarted = Symbol("CancelledBeforeStarted")
+private val StopSignal = Symbol("StopSignal")
+private val NullSignal = Symbol("NullSignal")
 
-private interface FusableStructuredStream<T> {
+internal interface FusableStructuredStream<T> {
     fun addCapacity(capacity: Int): Strum<T>
 }
 
@@ -257,7 +253,7 @@ private class QueueBackedStructuredStream<T>(
         else -> QueueBackedStructuredStream(producer, this.capacity + capacity)
     }
 
-    override fun forEach(consumer: Strum.StructuredStreamConsumer<T>) {
+    override fun forEach(consumer: Consumer<in T>) {
         strumInternal(
             producer,
             consumer,
@@ -277,7 +273,7 @@ private class RendezvousStructuredStream<T>(
     override fun addCapacity(capacity: Int): Strum<T> =
         if (capacity == 0) this else QueueBackedStructuredStream(producer, capacity)
 
-    override fun forEach(consumer: Strum.StructuredStreamConsumer<T>) {
+    override fun forEach(consumer: Consumer<in T>) {
         strumInternal(
             producer,
             consumer,
@@ -293,7 +289,7 @@ private class RendezvousStructuredStream<T>(
 
 private inline fun <T, TransferQueue : Queue<Any>, FinishSignal> strumInternal(
     noinline producer: StructuredStreamElementPasser<T>.() -> Unit,
-    consumer: Strum.StructuredStreamConsumer<T>,
+    consumer: Consumer<in T>,
     crossinline createTransferQueue: () -> TransferQueue,
     crossinline putInTransferQueue: (TransferQueue, Any) -> Unit,
     crossinline takeFromTransferQueue: (TransferQueue) -> Any,
