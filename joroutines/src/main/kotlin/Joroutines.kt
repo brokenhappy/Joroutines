@@ -1,13 +1,10 @@
 import java.time.Duration
-import java.util.Queue
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.Callable
-import java.util.concurrent.CompletableFuture
-import java.util.concurrent.Semaphore
-import java.util.concurrent.StructuredTaskScope
-import java.util.concurrent.SynchronousQueue
+import java.util.*
+import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.LockSupport
+import java.util.function.BiFunction
 import java.util.function.Consumer
 
 /**
@@ -42,7 +39,7 @@ fun <T> channelStrum(producer: StructuredStreamElementPasser<T>.() -> Unit): Str
     QueueBackedStructuredStream(producer, 0)
 
 interface Resource<out T> {
-    fun use(consumer: Consumer<in T>)
+    fun <R> use(consumer: BiFunction<JoroutineScope, in T, R>): R
 }
 
 interface ResourcePasser<T>: JoroutineScope {
@@ -182,49 +179,57 @@ fun sleep(millis: Long) {
     }
 }
 
+private val Done = Symbol("Done")
+private val Initial = Symbol("Starting")
+
 fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouCalledPass): Resource<T> = object : Resource<T> {
-    override fun use(consumer: Consumer<in T>) {
-        var consumerException: Throwable? = null
-        try {
-            joroutineScope {
-                val passFuture = CompletableFuture<T>()
-                val finishFuture = CompletableFuture<Unit>()
-                launch {
-                    val childScope = this
-                    try {
-                        resourceProducer(object : ResourcePasser<T>, JoroutineScope by childScope {
-                            override fun pass(resource: T): ProofYouCalledPass {
-                                if (passFuture.isDone) throw IllegalStateException("""
-                                    Resources must emit only once.
-                                    Once you have passed:
-                                    $passFuture.get()
-                                    And now you are trying to pass:
-                                    $resource
-                                """.trimIndent())
-                                passFuture.complete(resource)
-                                finishFuture.get()
-                                return ProofYouCalledPass.Instance
-                            }
-                        })
-                    } catch (e: Throwable) {
-                        passFuture.completeExceptionally(e)
-                        throw e
+    override fun <R> use(consumer: BiFunction<JoroutineScope, in T, R>): R = joroutineScope {
+        /** [Initial] | [Thread] of consumer | [T] */
+        val stateOne: AtomicReference<Any?> = AtomicReference(Initial)
+        /** [Initial] | [Thread] of producer */
+        val stateTwo: AtomicReference<Any?> = AtomicReference(Initial)
+        launch {
+            val childScope = this
+            resourceProducer(object : ResourcePasser<T>, JoroutineScope by childScope {
+                override fun pass(resource: T): ProofYouCalledPass {
+                    val producerThread = Thread.currentThread()
+                    if (stateTwo.compareAndSet(Initial, producerThread)) throw IllegalStateException("""
+                        Resources must emit only once.
+                        The current state is:
+                        ${stateOne.get()}
+                        And now you are trying to pass:
+                        $resource
+                    """.trimIndent())
+                    val producedBeforeConsumerBlocked = stateOne.compareAndSet(Initial, resource)
+                    if (!producedBeforeConsumerBlocked) {
+                        // If we lost the race, we need to unblock the consumer waiting for the resource.
+                        val threadOfConsumer = stateOne.get()
+                        stateOne.set(resource)
+                        LockSupport.unpark(threadOfConsumer as Thread)
+                    } else {
+                        stateOne.set(resource)
                     }
+                    while (true) {
+                        LockSupport.park()
+                        if (stateTwo.get() !== producerThread) break
+                        if (producerThread.isInterrupted) throw InterruptedException()
+                    }
+                    return ProofYouCalledPass.Instance
                 }
-                try {
-                    consumer.accept(passFuture.get())
-                    finishFuture.complete(Unit)
-                } catch (e: Throwable) {
-                    consumerException = e
-                    finishFuture.completeExceptionally(e)
-                    throw e
-                }
-            }
-        } catch (e: Throwable) {
-            // If consumer threw an exception, propagate that directly instead of the wrapped version
-            consumerException?.let { throw it }
-            throw e
+            })
         }
+        val consumerThread = Thread.currentThread()
+        if (stateOne.compareAndSet(Initial, consumerThread)) {
+            while (true) {
+                LockSupport.park()
+                if (stateOne.get() !== consumerThread) break
+                if (consumerThread.isInterrupted) throw InterruptedException()
+            }
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        consumer.apply(this, stateOne.get() as T)
+            .also { LockSupport.unpark(stateTwo.get() as Thread) }
     }
 }
 
@@ -397,7 +402,7 @@ interface MutableSharedStrum<T>: SharedStrum<T> {
 fun <T> MutableSharedStrum(
     replay: Int = 0,
     extraBufferCapacity: Int = 0,
-    onBufferOverflow: BufferOverflow = BufferOverflow.Block
+    onBufferOverflow: BufferOverflow = BufferOverflow.Block,
 ): MutableSharedStrum<T> {
     require(replay >= 0) { "replay cannot be negative, but was $replay" }
     require(extraBufferCapacity >= 0) { "extraBufferCapacity cannot be negative, but was $extraBufferCapacity" }
@@ -423,5 +428,16 @@ fun <T> MutableSharedStrum(
 //        override fun addCapacity(capacity: Int): Strum<T> {
 //            return fuseSharedStrum(capacity, onBufferOverflow)
 //        }
+    }
+}
+
+fun <V> AtomicReference<V>.update(updateFunction: (V) -> V) {
+    var prev: V = get()
+    var haveNext = false
+    while (true) {
+        var next: V? = null
+        if (!haveNext) next = updateFunction(prev)
+        if (weakCompareAndSetVolatile(prev, next)) return
+        haveNext = (prev === (get().also { prev = it }))
     }
 }
