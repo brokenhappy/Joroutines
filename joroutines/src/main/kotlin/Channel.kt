@@ -3,7 +3,7 @@ import Channel.Factory.BUFFERED
 import Channel.Factory.CONFLATED
 
 interface SendChannel<in E> {
-    suspend fun send(element: E)
+    fun send(element: E)
     fun close(cause: Throwable? = null): Boolean
     fun invokeOnClose(handler: (cause: Throwable?) -> Unit)
 }
@@ -26,11 +26,11 @@ interface Channel<E> : SendChannel<E>, ReceiveChannel<E> {
         /**
          * An unlimited buffer capacity.
          *
-         * `Channel(UNLIMITED)` creates a channel with an unlimited buffer, which never suspends the sender.
+         * `Channel(UNLIMITED)` creates a channel with an unlimited buffer, which never blocks the sender.
          * The total amount of elements that can be sent to the channel is limited only by the available memory.
          *
          * If [BufferOverflow] is specified for the channel, it is completely ignored,
-         * as the channel never suspends the sender.
+         * as the channel never blocks the sender.
          *
          * ```
          * val channel = Channel<Int>(Channel.UNLIMITED)
@@ -47,29 +47,19 @@ interface Channel<E> : SendChannel<E>, ReceiveChannel<E> {
         /**
          * The zero buffer capacity.
          *
-         * For the default [BufferOverflow] value of [BufferOverflow.SUSPEND],
+         * For the default [BufferOverflow] value of [BufferOverflow.Block],
          * `Channel(RENDEZVOUS)` creates a channel without a buffer.
          * An element is transferred from the sender to the receiver only when [send] and [receive] invocations meet
          * in time (that is, they _rendezvous_),
-         * so [send] suspends until another coroutine invokes [receive],
-         * and [receive] suspends until another coroutine invokes [send].
-         *
-         * ```
-         * val channel = Channel<Int>(Channel.RENDEZVOUS)
-         * check(channel.trySend(5).isFailure) // sending fails: no receiver is waiting
-         * launch(start = CoroutineStart.UNDISPATCHED) {
-         *     val element = channel.receive() // suspends
-         *     check(element == 3)
-         * }
-         * check(channel.trySend(3).isSuccess) // sending succeeds: receiver is waiting
-         * ```
+         * so [send] blocks until another coroutine invokes [receive],
+         * and [receive] blocks until another coroutine invokes [send].
          *
          * If a different [BufferOverflow] is specified,
          * `Channel(RENDEZVOUS)` creates a channel with a buffer of size 1:
          *
          * ```
-         * val channel = Channel<Int>(0, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-         * // None of the calls suspend, since the buffer overflow strategy is not SUSPEND
+         * val channel = Channel<Int>(0, onBufferOverflow = BufferOverflow.DropOldest)
+         * // None of the calls block, since the buffer overflow strategy is not Block
          * channel.send(1)
          * channel.send(2)
          * channel.send(3)
@@ -82,12 +72,12 @@ interface Channel<E> : SendChannel<E>, ReceiveChannel<E> {
          * A single-element buffer with conflating behavior.
          *
          * Specifying [CONFLATED] as the capacity in the `Channel(...)` factory function is equivalent to
-         * creating a channel with a buffer of size 1 and a [BufferOverflow] strategy of [BufferOverflow.DROP_OLDEST]:
-         * `Channel(1, onBufferOverflow = BufferOverflow.DROP_OLDEST)`.
+         * creating a channel with a buffer of size 1 and a [BufferOverflow] strategy of [BufferOverflow.DropOldest]:
+         * `Channel(1, onBufferOverflow = BufferOverflow.DropOldest)`.
          * Such a channel buffers at most one element and conflates all subsequent `send` and `trySend` invocations
          * so that the receiver always gets the last element sent, **losing** the previously sent elements:
          * see the "Undelivered elements" section in the [Channel] documentation.
-         * [Sending][send] to this channel never suspends, and [trySend] always succeeds.
+         * [Sending][send] to this channel never blocks, and [trySend] always succeeds.
          *
          * ```
          * val channel = Channel<Int>(Channel.CONFLATED)
@@ -97,10 +87,10 @@ interface Channel<E> : SendChannel<E>, ReceiveChannel<E> {
          * check(channel.receive() == 3)
          * ```
          *
-         * Specifying a [BufferOverflow] other than [BufferOverflow.SUSPEND] is not allowed with [CONFLATED], and
+         * Specifying a [BufferOverflow] other than [BufferOverflow.Block] is not allowed with [CONFLATED], and
          * an [IllegalArgumentException] is thrown if such a combination is used.
          * For creating a conflated channel that instead keeps the existing element in the channel and throws out
-         * the new one, use `Channel(1, onBufferOverflow = BufferOverflow.DROP_LATEST)`.
+         * the new one, use `Channel(1, onBufferOverflow = BufferOverflow.DropLatest)`.
          */
         const val CONFLATED: Int = -1
 
@@ -108,7 +98,7 @@ interface Channel<E> : SendChannel<E>, ReceiveChannel<E> {
          * A channel capacity marker that is substituted by the default buffer capacity.
          *
          * When passed as a parameter to the `Channel(...)` factory function, the default buffer capacity is used.
-         * For [BufferOverflow.SUSPEND] (the default buffer overflow strategy), the default capacity is 64,
+         * For [BufferOverflow.Block] (the default buffer overflow strategy), the default capacity is 64,
          * but on the JVM it can be overridden by setting the [DEFAULT_BUFFER_PROPERTY_NAME] system property.
          * The overridden value is used for all channels created with a default buffer capacity,
          * including those created in third-party libraries.
@@ -126,7 +116,7 @@ interface Channel<E> : SendChannel<E>, ReceiveChannel<E> {
          * If a different [BufferOverflow] is specified, `Channel(BUFFERED)` creates a channel with a buffer of size 1:
          *
          * ```
-         * val channel = Channel<Int>(Channel.BUFFERED, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+         * val channel = Channel<Int>(Channel.BUFFERED, onBufferOverflow = BufferOverflow.DropOldest)
          * channel.send(1)
          * channel.send(2)
          * channel.send(3)
@@ -181,7 +171,7 @@ interface Channel<E> : SendChannel<E>, ReceiveChannel<E> {
 // * // and closes the elements that were not delivered to the consumer
 // * val channel = Channel<Resource>(
 // *     capacity = 15,
-// *     onBufferOverflow = BufferOverflow.DROP_OLDEST,
+// *     onBufferOverflow = BufferOverflow.DropOldest,
 // *     onUndeliveredElement = { element -> element.close() }
 // * )
 // * // A sender's view of the channel
@@ -213,29 +203,29 @@ interface Channel<E> : SendChannel<E>, ReceiveChannel<E> {
 // */
 //fun <E> Channel(
 //    capacity: Int = RENDEZVOUS,
-//    onBufferOverflow: BufferOverflow = BufferOverflow.SUSPEND,
+//    onBufferOverflow: BufferOverflow = BufferOverflow.Suspend,
 //    onUndeliveredElement: ((E) -> Unit)? = null
 //): Channel<E> =
 //    when (capacity) {
 //        RENDEZVOUS -> {
-//            if (onBufferOverflow == BufferOverflow.SUSPEND)
+//            if (onBufferOverflow == BufferOverflow.Suspend)
 //                BufferedChannel(RENDEZVOUS, onUndeliveredElement) // an efficient implementation of rendezvous channel
 //            else
 //                ConflatedBufferedChannel(1, onBufferOverflow, onUndeliveredElement) // support buffer overflow with buffered channel
 //        }
 //        CONFLATED -> {
-//            require(onBufferOverflow == BufferOverflow.SUSPEND) {
+//            require(onBufferOverflow == BufferOverflow.Suspend) {
 //                "CONFLATED capacity cannot be used with non-default onBufferOverflow"
 //            }
-//            ConflatedBufferedChannel(1, BufferOverflow.DROP_OLDEST, onUndeliveredElement)
+//            ConflatedBufferedChannel(1, BufferOverflow.DropOldest, onUndeliveredElement)
 //        }
 //        UNLIMITED -> BufferedChannel(UNLIMITED, onUndeliveredElement) // ignores onBufferOverflow: it has buffer, but it never overflows
-//        BUFFERED -> { // uses default capacity with SUSPEND
-//            if (onBufferOverflow == BufferOverflow.SUSPEND) BufferedChannel(CHANNEL_DEFAULT_CAPACITY, onUndeliveredElement)
+//        BUFFERED -> { // uses default capacity with Suspend
+//            if (onBufferOverflow == BufferOverflow.Suspend) BufferedChannel(CHANNEL_DEFAULT_CAPACITY, onUndeliveredElement)
 //            else ConflatedBufferedChannel(1, onBufferOverflow, onUndeliveredElement)
 //        }
 //        else -> {
-//            if (onBufferOverflow === BufferOverflow.SUSPEND) BufferedChannel(capacity, onUndeliveredElement)
+//            if (onBufferOverflow === BufferOverflow.Suspend) BufferedChannel(capacity, onUndeliveredElement)
 //            else ConflatedBufferedChannel(capacity, onBufferOverflow, onUndeliveredElement)
 //        }
 //    }

@@ -2,16 +2,15 @@
  BIG DISCLAIMER
  I TAKE **NO** CREDIT, ALL THE IMPRESSIVE STUFF IN THIS FILE IS A COPY PASTE FROM kotlinx.coroutines.
  https://github.com/Kotlin/kotlinx.coroutines/blob/master/kotlinx-coroutines-core/common/src/flow/StateFlow.kt
- I just swapped out suspension points with LockSupport, I just more eagerly try not to suspend, because it's expensive
+ I just swapped out suspension points with LockSupport, I just more eagerly try not to block, because it's expensive
  with virtual threads.
  */
 
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 import java.util.function.Consumer
-import kotlin.coroutines.Continuation
 
-private class Symbol(private val name: String) {
+internal class Symbol(private val name: String) {
     override fun toString(): String = name
 
     @Suppress("UNCHECKED_CAST", "NOTHING_TO_INLINE")
@@ -33,9 +32,9 @@ class StateStrumSlot : AbstractSharedStrumSlot<StateStrumImpl<*>>() {
         return true
     }
 
-    override fun freeLocked(strum: StateStrumImpl<*>): Array<Continuation<Unit>?> {
+    override fun freeLocked(strum: StateStrumImpl<*>): Array<ThreadBasedContinuation?> {
         _state.set(null) // free now
-        return EMPTY_RESUMES // nothing more to do
+        return EMPTY_PARKED_THREADS // nothing more to do
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -47,7 +46,7 @@ class StateStrumSlot : AbstractSharedStrumSlot<StateStrumImpl<*>>() {
                 state === None -> { // mark as pending
                     if (_state.compareAndSet(state, Pending)) return
                 }
-                else -> { // must be a suspend continuation state
+                else -> { // must be a blocked state
                     // we must still use CAS here since continuation may get cancelled and free the slot at any time
                     if (_state.compareAndSet(state, None)) {
                         LockSupport.unpark(state as Thread)
@@ -148,8 +147,8 @@ class StateStrumImpl<T>(initialState: T) : AbstractSharedStrum<StateStrumSlot>()
                     oldState = newState
                 }
                 // Note: if awaitPending is cancelled, then it bails out of this loop and calls freeSlot
-                if (!slot.takePending()) { // try fast-path without suspending first
-                    slot.awaitPending() // only suspend for new values when needed
+                if (!slot.takePending()) { // try fast-path without blocking first
+                    slot.awaitPending() // only block for new values when needed
                 }
             }
         } finally {
@@ -159,4 +158,8 @@ class StateStrumImpl<T>(initialState: T) : AbstractSharedStrum<StateStrumSlot>()
 
     override fun createSlot() = StateStrumSlot()
     override fun createSlotArray(size: Int): Array<StateStrumSlot?> = arrayOfNulls(size)
+
+    override fun resetReplayCache() {
+        throw UnsupportedOperationException("MutableStateFlow.resetReplayCache is not supported")
+    }
 }

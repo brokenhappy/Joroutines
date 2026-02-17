@@ -1,16 +1,23 @@
+/*
+ BIG DISCLAIMER
+ I TAKE **NO** CREDIT, ALL THE IMPRESSIVE STUFF IN THIS FILE IS A COPY PASTE FROM kotlinx.coroutines.
+ https://github.com/Kotlin/kotlinx.coroutines/blob/master/kotlinx-coroutines-core/common/src/flow/internal/AbstractSharedFlow.kt
+ I just swapped out suspension points with LockSupport, I just more eagerly try not to block, because it's expensive
+ with virtual threads.
+ */
+
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.Continuation
-import kotlin.coroutines.resume
+import java.util.concurrent.locks.LockSupport
 
 @JvmField
-internal val EMPTY_RESUMES = arrayOfNulls<Continuation<Unit>?>(0)
+internal val EMPTY_PARKED_THREADS = arrayOfNulls<ThreadBasedContinuation?>(0)
 
-public abstract class AbstractSharedStrumSlot<F> {
+abstract class AbstractSharedStrumSlot<F> {
     abstract fun allocateLocked(strum: F): Boolean
-    abstract fun freeLocked(strum: F): Array<Continuation<Unit>?> // returns continuations to resume after lock
+    abstract fun freeLocked(strum: F): Array<ThreadBasedContinuation?> // returns continuations to resume after lock
 }
 
-public abstract class AbstractSharedStrum<S : AbstractSharedStrumSlot<*>> {
+abstract class AbstractSharedStrum<S : AbstractSharedStrumSlot<*>> {
     protected var slots: Array<S?>? = null // allocated when needed
         private set
     protected var nCollectors = 0 // number of allocated (!free) slots
@@ -20,6 +27,8 @@ public abstract class AbstractSharedStrum<S : AbstractSharedStrumSlot<*>> {
     protected abstract fun createSlot(): S
 
     protected abstract fun createSlotArray(size: Int): Array<S?>
+
+    abstract fun resetReplayCache()
 
     @Suppress("UNCHECKED_CAST")
     protected fun allocateSlot(): S {
@@ -58,11 +67,11 @@ public abstract class AbstractSharedStrum<S : AbstractSharedStrumSlot<*>> {
             (slot as AbstractSharedStrumSlot<Any>).freeLocked(this)
         }
         /*
-         * Resume suspended coroutines.
+         * Resume parked threads.
          * This can happen when the subscriber that was freed was a slow one and was holding up buffer.
          * When this subscriber was freed, previously queued emitted can now wake up and are resumed here.
          */
-        for (cont in resumes) cont?.resume(Unit)
+        for (cont in resumes) cont?.unpark()
     }
 
     protected inline fun forEachSlotLocked(block: (S) -> Unit) {
@@ -71,6 +80,10 @@ public abstract class AbstractSharedStrum<S : AbstractSharedStrumSlot<*>> {
             if (slot != null) block(slot)
         }
     }
+}
+
+internal fun Thread.unpark() {
+    LockSupport.unpark(this)
 }
 
 internal inline fun <T> AtomicReference<T>.loop(action: AtomicReference<T>.(value: T) -> Unit) {

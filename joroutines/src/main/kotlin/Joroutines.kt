@@ -322,3 +322,106 @@ private inline fun <T, TransferQueue : Queue<Any>, FinishSignal> strumInternal(
         }
     }
 }
+
+interface SharedStrum<out T> : Strum<T> {
+    /**
+     * Accepts the given [consumer] and passes values into it.
+     * To emit values from a shared strum into a specific collector, either `collector.emitAll(strum)` or `collect { ... }`
+     * SAM-conversion can be used.
+     *
+     * **A shared strum never completes**. A call to [Strum.forEach] or any other terminal operator
+     * on a shared strum never completes normally.
+     *
+     * It is guaranteed that, by the time the first suspension happens, [forEach] has already subscribed to the
+     * [SharedStrum] and is eligible for receiving emissions.
+     *
+     * @see [Strum.forEach] for implementation and inheritance details.
+     */
+    override fun forEach(consumer: Consumer<in T>): Nothing
+}
+
+interface MutableSharedStrum<T>: SharedStrum<T> {
+    /**
+     * Emits a [value] to this shared strum, blocking on buffer overflow.
+     *
+     * This call can block only when the [BufferOverflow] strategy is
+     * [Block][BufferOverflow.Block] **and** there are subscribers collecting this shared strum.
+     *
+     * If there are no subscribers, the buffer is not used.
+     * Instead, the most recently emitted value is simply stored into
+     * the replay cache if one was configured, displacing the older elements there,
+     * or dropped if no replay cache was configured.
+     *
+     * See [tryEmit] for a non-blocking variant of this function.
+     *
+     * This method is **thread-safe** and can be safely invoked from concurrent coroutines without
+     * external synchronization.
+     */
+    fun emit(value: T)
+
+    /**
+     * Tries to emit a [value] to this shared strum without blocking. It returns `true` if the value was
+     * emitted successfully (see below). When this function returns `false`, it means that a call to a plain [emit]
+     * function would block until there is buffer space available.
+     *
+     * This call can return `false` only when the [BufferOverflow] strategy is
+     * [Block][BufferOverflow.Block] **and** there are subscribers collecting this shared strum.
+     *
+     * If there are no subscribers, the buffer is not used.
+     * Instead, the most recently emitted value is simply stored into
+     * the replay cache if one was configured, displacing the older elements there,
+     * or dropped if no replay cache was configured. In any case, `tryEmit` returns `true`.
+     *
+     * This method is **thread-safe** and can be safely invoked from concurrent coroutines without
+     * external synchronization.
+     */
+    fun tryEmit(value: T): Boolean
+}
+
+/**
+ * Creates a [MutableSharedStrum] with the given configuration parameters.
+ *
+ * This function throws [IllegalArgumentException] on unsupported values of parameters or combinations thereof.
+ *
+ * @param replay the number of values replayed to new subscribers (cannot be negative, defaults to zero).
+ * @param extraBufferCapacity the number of values buffered in addition to `replay`.
+ *   [emit][MutableSharedStrum.emit] does not block while there is a buffer space remaining (optional, cannot be negative, defaults to zero).
+ * @param onBufferOverflow configures an [emit][MutableSharedStrum.emit] action on buffer overflow. Optional, defaults to
+ *   [blocking][BufferOverflow.Block] attempts to emit a value.
+ *   Values other than [BufferOverflow.Block] are supported only when `replay > 0` or `extraBufferCapacity > 0`.
+ *   **Buffer overflow can happen only when there is at least one subscriber that is not ready to accept
+ *   the new value.** In the absence of subscribers only the most recent [replay] values are stored and
+ *   the buffer overflow behavior is never triggered and has no effect.
+ */
+@Suppress("UNCHECKED_CAST")
+fun <T> MutableSharedStrum(
+    replay: Int = 0,
+    extraBufferCapacity: Int = 0,
+    onBufferOverflow: BufferOverflow = BufferOverflow.Block
+): MutableSharedStrum<T> {
+    require(replay >= 0) { "replay cannot be negative, but was $replay" }
+    require(extraBufferCapacity >= 0) { "extraBufferCapacity cannot be negative, but was $extraBufferCapacity" }
+    require(replay > 0 || extraBufferCapacity > 0 || onBufferOverflow == BufferOverflow.Block) {
+        "replay or extraBufferCapacity must be positive with non-default onBufferOverflow strategy $onBufferOverflow"
+    }
+    val bufferCapacity0 = replay + extraBufferCapacity
+    val bufferCapacity = if (bufferCapacity0 < 0) Int.MAX_VALUE else bufferCapacity0 // coerce to MAX_VALUE on overflow
+    return object: MutableSharedStrum<T> //, FusableStructuredStream<T> TODO: Implement
+    {
+        val delegate = SharedStrumImpl<T>(replay, bufferCapacity, onBufferOverflow)
+
+        override fun tryEmit(value: T): Boolean = delegate.tryEmit(value)
+
+        override fun emit(value: T) {
+            delegate.emit(value)
+        }
+
+        override fun forEach(consumer: Consumer<in T>): Nothing {
+            delegate.forEach(consumer)
+        }
+
+//        override fun addCapacity(capacity: Int): Strum<T> {
+//            return fuseSharedStrum(capacity, onBufferOverflow)
+//        }
+    }
+}
