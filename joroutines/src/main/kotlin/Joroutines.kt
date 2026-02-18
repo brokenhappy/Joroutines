@@ -180,13 +180,13 @@ fun sleep(millis: Long) {
 }
 
 private val Done = Symbol("Done")
-private val Initial = Symbol("Starting")
+private val Initial = Symbol("Initial")
 
 fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouCalledPass): Resource<T> = object : Resource<T> {
     override fun <R> use(consumer: BiFunction<JoroutineScope, in T, R>): R = joroutineScope {
         /** [Initial] | [Thread] of consumer | [T] */
         val stateOne: AtomicReference<Any?> = AtomicReference(Initial)
-        /** [Initial] | [Thread] of producer */
+        /** [Initial] | [Thread] of producer | [Done] */
         val stateTwo: AtomicReference<Any?> = AtomicReference(Initial)
         launch {
             val childScope = this
@@ -229,7 +229,11 @@ fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouCalledPass): 
 
         @Suppress("UNCHECKED_CAST")
         consumer.apply(this, stateOne.get() as T)
-            .also { LockSupport.unpark(stateTwo.get() as Thread) }
+            .also {
+                val thread = stateTwo.get() as Thread
+                stateTwo.set(Done)
+                LockSupport.unpark(thread)
+            }
     }
 }
 
