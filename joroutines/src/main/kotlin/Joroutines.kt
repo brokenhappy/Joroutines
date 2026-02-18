@@ -193,7 +193,7 @@ fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouCalledPass): 
             resourceProducer(object : ResourcePasser<T>, JoroutineScope by childScope {
                 override fun pass(resource: T): ProofYouCalledPass {
                     val producerThread = Thread.currentThread()
-                    if (stateTwo.compareAndSet(Initial, producerThread)) throw IllegalStateException("""
+                    if (!stateTwo.compareAndSet(Initial, producerThread)) throw IllegalStateException("""
                         Resources must emit only once.
                         The current state is:
                         ${stateOne.get()}
