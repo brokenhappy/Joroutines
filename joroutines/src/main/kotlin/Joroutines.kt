@@ -4,26 +4,24 @@ import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
-import java.util.function.BiFunction
-import java.util.function.Consumer
 
 /**
  * Represents a STRUctured STReaM. A Stream, but it's compatible with structured concurrency.
  */
 interface Strum<out T> {
-    fun forEach(consumer: Consumer<in T>)
+    fun forEach(consumer: ThrowingConsumer<in T>)
 
     /**
      * Runs [consumer] for each element in the stream similar to [forEach].
      */
-    fun forEachLatest(consumer: Consumer<in T>) {
-        joroutineScope {
+    fun forEachLatest(consumer: ThrowingConsumer<in T>) {
+        joroutineScope { scope ->
             var job: StructuredTask? = null
-            forEach {
+            forEach { element ->
                 job?.cancel()
                 job?.join()
-                job = launch {
-                    consumer.accept(it)
+                job = scope.launch {
+                    consumer.acceptThrowing(element)
                 }
             }
         }
@@ -34,12 +32,12 @@ interface StructuredStreamElementPasser<T>: JoroutineScope {
     fun pass(element: T)
 }
 
-fun <T> strum(producer: StructuredStreamElementPasser<T>.() -> Unit): Strum<T> = RendezvousStructuredStream(producer)
-fun <T> channelStrum(producer: StructuredStreamElementPasser<T>.() -> Unit): Strum<T> =
+fun <T> strum(producer: ThrowingConsumer<StructuredStreamElementPasser<T>>): Strum<T> = RendezvousStructuredStream(producer)
+fun <T> channelStrum(producer: ThrowingConsumer<StructuredStreamElementPasser<T>>): Strum<T> =
     QueueBackedStructuredStream(producer, 64)
 
 interface Resource<out T> {
-    fun <R> use(consumer: BiFunction<JoroutineScope, in T, R>): R
+    fun <R> use(consumer: ThrowingFunction<in T, R>): R
 }
 
 interface ResourcePasser<T>: JoroutineScope {
@@ -48,8 +46,8 @@ interface ResourcePasser<T>: JoroutineScope {
 }
 
 interface JoroutineScope {
-    fun launch(block: JoroutineScope.() -> Unit): StructuredTask
-    fun <T> async(block: JoroutineScope.() -> T): DeferredTask<T>
+    fun launch(block: ThrowingConsumer<in JoroutineScope>): StructuredTask
+    fun <T> async(block: ThrowingFunction<in JoroutineScope, T>): DeferredTask<T>
 }
 
 interface StructuredTask {
@@ -60,7 +58,7 @@ interface DeferredTask<T>: StructuredTask {
     fun await(): T
 }
 
-fun <T> withTimeout(timeoutMillis: Long, block: JoroutineScope.() -> T): T = joroutineScopeInternal(
+fun <T> withTimeout(timeoutMillis: Long, block: ThrowingFunction<in JoroutineScope, T>): T = joroutineScopeInternal(
     StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow()) { config ->
         config.withTimeout(Duration.ofMillis(timeoutMillis))
     },
@@ -72,12 +70,12 @@ fun awaitInterruption(): Nothing {
     throw AssertionError("Should never be reached")
 }
 
-fun <T> joroutineScope(block: JoroutineScope.() -> T): T =
+fun <T> joroutineScope(block: ThrowingFunction<in JoroutineScope, T>): T =
     joroutineScopeInternal(StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow()), block)
 
 fun <T> joroutineScopeInternal(
     scope: StructuredTaskScope<Any?, Any>,
-    block: JoroutineScope.() -> T,
+    block: ThrowingFunction<in JoroutineScope, T>,
 ): T = scope.use { forkScope ->
     val forkMessages = ArrayBlockingQueue<Any>(8)
     val runningForkCounter = AtomicInteger(1) // Start at 1 to account for main branch
@@ -89,8 +87,8 @@ fun <T> joroutineScopeInternal(
 
     val mainBranch = forkScope.fork<T>(Callable {
         try {
-            block(object : JoroutineScope {
-                override fun launch(block: JoroutineScope.() -> Unit): StructuredTask {
+            block.applyThrowing(object : JoroutineScope {
+                override fun launch(block: ThrowingConsumer<in JoroutineScope>): StructuredTask {
                     val completion = CompletableFuture<Unit>()
                     val threadOrCancelled = AtomicReference<Any?>(null)
 
@@ -103,7 +101,7 @@ fun <T> joroutineScopeInternal(
                         }
 
                         try {
-                            joroutineScope { block() }
+                            joroutineScope { block.acceptThrowing(it) }
                         } catch (t: InterruptedException) {
                             // In this situation we aren't entirely sure what's happening, yet.
                             // It's important for us to differentiate between whether only our thread is being canceled
@@ -132,11 +130,11 @@ fun <T> joroutineScopeInternal(
                     }
                 }
 
-                override fun <T> async(block: JoroutineScope.() -> T): DeferredTask<T> {
+                override fun <T> async(block: ThrowingFunction<in JoroutineScope, T>): DeferredTask<T> {
                     val deferred = CompletableFuture<T>()
-                    val childTask = launch {
+                    val childTask = launch { scope ->
                         try {
-                            deferred.complete(block())
+                            deferred.complete(block.applyThrowing(scope))
                         } catch (t: Throwable) {
                             deferred.completeExceptionally(t)
                             throw t
@@ -182,15 +180,14 @@ fun sleep(millis: Long) {
 private val Done = Symbol("Done")
 private val Initial = Symbol("Initial")
 
-fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouCalledPass): Resource<T> = object : Resource<T> {
-    override fun <R> use(consumer: BiFunction<JoroutineScope, in T, R>): R = joroutineScope {
+fun <T> resource(resourceProducer: ThrowingFunction<ResourcePasser<T>, ProofYouCalledPass>): Resource<T> = object : Resource<T> {
+    override fun <R> use(consumer: ThrowingFunction<in T, R>): R = joroutineScope { scope ->
         /** [Initial] | [Thread] of consumer | [T] */
         val stateOne: AtomicReference<Any?> = AtomicReference(Initial)
         /** [Initial] | [Thread] of producer | [Done] */
         val stateTwo: AtomicReference<Any?> = AtomicReference(Initial)
-        launch {
-            val childScope = this
-            resourceProducer(object : ResourcePasser<T>, JoroutineScope by childScope {
+        scope.launch { childScope ->
+            resourceProducer.applyThrowing(object : ResourcePasser<T>, JoroutineScope by childScope {
                 override fun pass(resource: T): ProofYouCalledPass {
                     val producerThread = Thread.currentThread()
                     if (!stateTwo.compareAndSet(Initial, producerThread)) throw IllegalStateException("""
@@ -228,7 +225,7 @@ fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouCalledPass): 
         }
 
         @Suppress("UNCHECKED_CAST")
-        consumer.apply(this, stateOne.get() as T)
+        consumer.apply(stateOne.get() as T)
             .also {
                 val thread = stateTwo.get() as Thread
                 stateTwo.set(Done)
@@ -254,7 +251,7 @@ internal interface FusableStructuredStream<T> {
 }
 
 private class QueueBackedStructuredStream<T>(
-    private val producer: StructuredStreamElementPasser<T>.() -> Unit,
+    private val producer: ThrowingConsumer<StructuredStreamElementPasser<T>>,
     private val capacity: Int,
 ): Strum<T>, FusableStructuredStream<T> {
     override fun addCapacity(capacity: Int): Strum<T> = when (capacity) {
@@ -262,7 +259,7 @@ private class QueueBackedStructuredStream<T>(
         else -> QueueBackedStructuredStream(producer, this.capacity + capacity)
     }
 
-    override fun forEach(consumer: Consumer<in T>) {
+    override fun forEach(consumer: ThrowingConsumer<in T>) {
         strumInternal(
             producer,
             consumer,
@@ -277,12 +274,12 @@ private class QueueBackedStructuredStream<T>(
 }
 
 private class RendezvousStructuredStream<T>(
-    private val producer: StructuredStreamElementPasser<T>.() -> Unit,
+    private val producer: ThrowingConsumer<StructuredStreamElementPasser<T>>,
 ): Strum<T>, FusableStructuredStream<T> {
     override fun addCapacity(capacity: Int): Strum<T> =
         if (capacity == 0) this else QueueBackedStructuredStream(producer, capacity)
 
-    override fun forEach(consumer: Consumer<in T>) {
+    override fun forEach(consumer: ThrowingConsumer<in T>) {
         strumInternal(
             producer,
             consumer,
@@ -297,8 +294,8 @@ private class RendezvousStructuredStream<T>(
 }
 
 private inline fun <T, TransferQueue : Queue<Any>, FinishSignal> strumInternal(
-    noinline producer: StructuredStreamElementPasser<T>.() -> Unit,
-    consumer: Consumer<in T>,
+    producer: ThrowingConsumer<StructuredStreamElementPasser<T>>,
+    consumer: ThrowingConsumer<in T>,
     crossinline createTransferQueue: () -> TransferQueue,
     crossinline putInTransferQueue: (TransferQueue, Any) -> Unit,
     crossinline takeFromTransferQueue: (TransferQueue) -> Any,
@@ -306,13 +303,12 @@ private inline fun <T, TransferQueue : Queue<Any>, FinishSignal> strumInternal(
     crossinline acquireFinishSignal: (FinishSignal) -> Unit,
     crossinline releaseFinishSignal: (FinishSignal) -> Unit,
 ) {
-    joroutineScope {
+    joroutineScope { scope ->
         val itemTransferQueue = createTransferQueue()
         val finishSignal = createFinishSignal()
-        launch {
-            val childScope = this
+        scope.launch { childScope ->
             try {
-                producer(object : StructuredStreamElementPasser<T>, JoroutineScope by childScope {
+                producer.acceptThrowing(object : StructuredStreamElementPasser<T>, JoroutineScope by childScope {
                     override fun pass(element: T) {
                         putInTransferQueue(itemTransferQueue, element ?: NullSignal)
                         acquireFinishSignal(finishSignal)
@@ -346,7 +342,7 @@ interface SharedStrum<out T> : Strum<T> {
      *
      * @see [Strum.forEach] for implementation and inheritance details.
      */
-    override fun forEach(consumer: Consumer<in T>): Nothing
+    override fun forEach(consumer: ThrowingConsumer<in T>): Nothing
 }
 
 interface MutableSharedStrum<T>: SharedStrum<T> {
@@ -425,23 +421,12 @@ fun <T> MutableSharedStrum(
             delegate.emit(value)
         }
 
-        override fun forEach(consumer: Consumer<in T>): Nothing {
+        override fun forEach(consumer: ThrowingConsumer<in T>): Nothing {
             delegate.forEach(consumer)
         }
 
 //        override fun addCapacity(capacity: Int): Strum<T> {
 //            return fuseSharedStrum(capacity, onBufferOverflow)
 //        }
-    }
-}
-
-fun <V> AtomicReference<V>.update(updateFunction: (V) -> V) {
-    var prev: V = get()
-    var haveNext = false
-    while (true) {
-        var next: V? = null
-        if (!haveNext) next = updateFunction(prev)
-        if (weakCompareAndSetVolatile(prev, next)) return
-        haveNext = (prev === (get().also { prev = it }))
     }
 }

@@ -166,4 +166,5 @@ class ResourceTest {
     }
 }
 
-fun <T, R> Resource<T>.use(block: JoroutineScope.(T) -> R): R = use { scope, resource -> block(scope, resource) }
+fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouCalledPass): Resource<T> =
+    resource(ThrowingFunction { resourceProducer(it) })

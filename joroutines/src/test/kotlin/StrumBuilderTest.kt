@@ -1,5 +1,13 @@
 import com.woutwerkman.withControlAndSubjectExecutionAlignment
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.processNextEventInCurrentThread
+import kotlinx.coroutines.withContext
 import kotlin.test.Test
+import kotlin.time.Duration.Companion.nanoseconds
+import kotlin.time.measureTime
 
 class StrumBuilderTest {
     @Test
@@ -102,3 +110,40 @@ class StrumBuilderTest {
         )
     }
 }
+
+suspend fun main() {
+    (0..105)
+        .map {
+            measureTime {
+                strum {
+                    repeat(10_000) {
+                        pass(it)
+                    }
+                }.forEach {}
+            }.inWholeNanoseconds
+        }
+        .drop(5)
+        .average()
+        .nanoseconds
+        .also(::println)
+    (0..105)
+        .map {
+            measureTime {
+                channelFlow {
+                    repeat(10_000) {
+                        send(it)
+                    }
+                }.collect {  }
+            }.inWholeNanoseconds
+        }
+        .drop(5)
+        .average()
+        .nanoseconds
+        .also(::println)
+}
+
+fun <T> strum(producer: StructuredStreamElementPasser<T>.() -> Unit): Strum<T> =
+    strum(ThrowingConsumer { producer(it) })
+
+fun <T> channelStrum(producer: StructuredStreamElementPasser<T>.() -> Unit): Strum<T> =
+    channelStrum(ThrowingConsumer { producer(it) })

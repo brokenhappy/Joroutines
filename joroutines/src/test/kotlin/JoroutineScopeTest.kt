@@ -254,3 +254,5 @@ class JoroutineScopeTest {
         assertTrue(childCompleted.get())
     }
 }
+
+fun <T> joroutineScope(block: JoroutineScope.() -> T): T = joroutineScope(ThrowingFunction { block(it) })

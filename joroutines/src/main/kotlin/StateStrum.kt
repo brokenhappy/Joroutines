@@ -81,7 +81,7 @@ fun <T> MutableStateStrum(initialValue: T): MutableStateStrum<T> = object: Mutab
     override var value: T by delegate::value
     override fun compareAndSet(expect: T, update: T): Boolean = delegate.compareAndSet(expect, update)
 
-    override fun forEach(consumer: Consumer<in T>) {
+    override fun forEach(consumer: ThrowingConsumer<in T>) {
         delegate.forEach(consumer)
     }
 
