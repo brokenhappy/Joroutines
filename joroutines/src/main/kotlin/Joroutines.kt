@@ -36,7 +36,7 @@ interface StructuredStreamElementPasser<T>: JoroutineScope {
 
 fun <T> strum(producer: StructuredStreamElementPasser<T>.() -> Unit): Strum<T> = RendezvousStructuredStream(producer)
 fun <T> channelStrum(producer: StructuredStreamElementPasser<T>.() -> Unit): Strum<T> =
-    QueueBackedStructuredStream(producer, 0)
+    QueueBackedStructuredStream(producer, 64)
 
 interface Resource<out T> {
     fun <R> use(consumer: BiFunction<JoroutineScope, in T, R>): R
