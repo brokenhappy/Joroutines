@@ -437,7 +437,10 @@ private fun initialThreadAndParkingStatus() = ThreadBasedContinuation(Thread.cur
  * So they need to check whether the reason for unparking still holds.
  */
 class ThreadBasedContinuation(
+    @JvmField
     @PublishedApi internal val thread: Thread,
+    @JvmField
+    @Volatile
     @PublishedApi internal var shouldGetUnparked: Boolean = false,
 ) {
     /** Handles spurious unparks */
