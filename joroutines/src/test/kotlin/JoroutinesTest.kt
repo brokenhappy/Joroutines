@@ -168,7 +168,7 @@ class JoroutinesTest {
                     align("both started")
                     try {
                         awaitInterruption()
-                    } catch (e: InterruptedException) {
+                    } catch (_: InterruptedException) {
                         alignNonInterruptible("task cancelled")
                     }
                 }
@@ -276,7 +276,7 @@ class JoroutinesTest {
                     align("both started")
                     try {
                         awaitInterruption()
-                    } catch (e: InterruptedException) {
+                    } catch (_: InterruptedException) {
                         taskCancelled.set(true)
                     }
                 }
@@ -296,7 +296,7 @@ class JoroutinesTest {
                     align("both started")
                     try {
                         awaitInterruption()
-                    } catch (e: InterruptedException) {
+                    } catch (_: InterruptedException) {
                         asyncCancelled.set(true)
                         -1
                     }
