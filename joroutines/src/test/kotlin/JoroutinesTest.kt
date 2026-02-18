@@ -296,7 +296,6 @@ class JoroutinesTest {
                     align("both started")
                     try {
                         awaitInterruption()
-                        0
                     } catch (e: InterruptedException) {
                         asyncCancelled.set(true)
                         -1
