@@ -77,12 +77,29 @@ fun <T> joroutineScopeInternal(
     scope: StructuredTaskScope<Any?, Any>,
     block: ThrowingFunction<in JoroutineScope, T>,
 ): T = scope.use { forkScope ->
-    val forkMessages = ArrayBlockingQueue<Any>(8)
+    val forkMessages = Channel.create<Runnable>(4)
     val runningForkCounter = AtomicInteger(1) // Start at 1 to account for main branch
 
     fun decrementForkCounter() {
-        val newNum = runningForkCounter.decrementAndGet()
-        if (newNum == 0) forkMessages.put(StopSignal)
+        if (runningForkCounter.decrementAndGet() == 0) {
+            fun stopMainBranch(recursionDepth: Int) {
+                try {
+                    forkMessages.close()
+                } catch (e: InterruptedException) {
+                    if (recursionDepth > 10) {
+                        Thread.ofVirtual().start {
+                            stopMainBranch(0) // Just try non-cancellable fire-and-forget
+                        }
+                    } else {
+                        Thread.interrupted()
+                        stopMainBranch(recursionDepth + 1)
+                        Thread.currentThread().interrupt()
+                    }
+                    throw e
+                }
+            }
+            stopMainBranch(0)
+        }
     }
 
     val mainBranch = forkScope.fork<T>(Callable {
@@ -111,7 +128,10 @@ fun <T> joroutineScopeInternal(
                             decrementForkCounter()
                             completion.complete(Unit)
                         }
-                    })
+                    }
+
+                    forkMessages.send(runnable)
+
                     return object : StructuredTask {
                         override fun join() {
                             completion.get()
@@ -134,10 +154,7 @@ fun <T> joroutineScopeInternal(
             decrementForkCounter()
         }
     })
-    while (true) {
-        val message = forkMessages.take()
-        if (message === StopSignal) break
-        val runnable = message as Runnable
+    forkMessages.strum().forEach { runnable ->
         forkScope.fork(Callable { runnable.run() })
     }
     forkScope.join()
