@@ -26,6 +26,24 @@ interface Strum<out T> {
             }
         }
     }
+
+    fun <R> map(function: ThrowingFunction<in T, R>): Strum<R> = strum { producer ->
+        forEach { element ->
+            producer.pass(function.applyThrowing(element))
+        }
+    }
+
+    private class FirstFinishedException(val value: Any?) : RuntimeException("Strum was stopped", null, false, false)
+
+    fun first(): T = try {
+        forEach { element ->
+            throw FirstFinishedException(element)
+        }
+        throw NoSuchElementException("Strum was empty")
+    } catch (e: FirstFinishedException) {
+        @Suppress("UNCHECKED_CAST")
+        e.value as T
+    }
 }
 
 interface StructuredStreamElementPasser<T> {
