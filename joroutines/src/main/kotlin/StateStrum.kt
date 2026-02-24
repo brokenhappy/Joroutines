@@ -103,6 +103,7 @@ internal fun <T> StateStrum<T>.fuseStateStrum(
 ): Strum<T> =
     // state flow is always conflated so additional conflation does not have any effect
     // assert { capacity != Channel.CONFLATED } // should be desugared by callers
-    if ((capacity in 0..1 || capacity == Channel.BUFFERED)) this
-    else TODO() // fuseSharedStrum(capacity)
+    //    if ((capacity in 0..1 || capacity == Channel.BUFFERED)) this
+    //    else TODO() // fuseSharedStrum(capacity)
+    TODO()
 
