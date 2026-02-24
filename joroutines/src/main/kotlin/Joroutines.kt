@@ -157,7 +157,12 @@ fun <T> joroutineScopeInternal(
     forkMessages.strum().forEach { runnable ->
         forkScope.fork(Callable { runnable.run() })
     }
-    forkScope.join()
+
+    try {
+        forkScope.join()
+    } catch (e: StructuredTaskScope.FailedException) {
+        throw e.cause!!
+    }
     mainBranch.get()
 }
 

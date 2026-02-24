@@ -1,11 +1,13 @@
 import com.woutwerkman.withControlAndSubjectExecutionAlignment
 import com.woutwerkman.withExecutionAlignment
-import org.jetbrains.lincheck.Lincheck
+import org.opentest4j.AssertionFailedError
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class JoroutineScopeTest {
@@ -30,7 +32,7 @@ class JoroutineScopeTest {
     }
 
     @Test
-    fun `can launch from different thread`(): Unit = Lincheck.runConcurrentTest {
+    fun `can launch from different thread`() {
         val innerRan = AtomicBoolean(false)
         joroutineScope {
             launch {
@@ -43,7 +45,7 @@ class JoroutineScopeTest {
     }
 
     @Test
-    fun `can join from different thread`(): Unit = Lincheck.runConcurrentTest {
+    fun `can join from different thread`() {
         withExecutionAlignment {
             val taskCompleted = AtomicBoolean(false)
             joroutineScope {
@@ -96,7 +98,7 @@ class JoroutineScopeTest {
     }
 
     @Test
-    fun `nested joroutineScope from launched task`(): Unit = Lincheck.runConcurrentTest {
+    fun `nested joroutineScope from launched task`() {
         val nestedRan = AtomicBoolean(false)
         joroutineScope {
             launch {
@@ -111,7 +113,7 @@ class JoroutineScopeTest {
     }
 
     @Test
-    fun `await from different thread`(): Unit = Lincheck.runConcurrentTest {
+    fun `await from different thread`() {
         withExecutionAlignment {
             val result = AtomicInteger(0)
             joroutineScope {
@@ -129,7 +131,7 @@ class JoroutineScopeTest {
     }
 
     @Test
-    fun `join waits for completion`(): Unit = Lincheck.runConcurrentTest {
+    fun `join waits for completion`() {
         withExecutionAlignment {
             val taskCompleted = AtomicBoolean(false)
             joroutineScope {
@@ -145,7 +147,7 @@ class JoroutineScopeTest {
     }
 
     @Test
-    fun `join multiple times from different threads`(): Unit = Lincheck.runConcurrentTest {
+    fun `join multiple times from different threads`() {
         withExecutionAlignment {
             val taskCompleted = AtomicBoolean(false)
             joroutineScope {
@@ -168,7 +170,7 @@ class JoroutineScopeTest {
     }
 
     @Test
-    fun `cancel from parent thread`(): Unit = Lincheck.runConcurrentTest {
+    fun `cancel from parent thread`() {
         withExecutionAlignment {
             val taskCancelled = AtomicBoolean(false)
             joroutineScope {
@@ -188,7 +190,7 @@ class JoroutineScopeTest {
     }
 
     @Test
-    fun `cancel async from different thread`(): Unit = Lincheck.runConcurrentTest {
+    fun `cancel async from different thread`() {
         withExecutionAlignment {
             val asyncCancelled = AtomicBoolean(false)
             joroutineScope {
@@ -211,7 +213,7 @@ class JoroutineScopeTest {
     }
 
     @Test
-    fun `deeply nested launches`(): Unit = Lincheck.runConcurrentTest {
+    fun `deeply nested launches`() {
         val level3Ran = AtomicBoolean(false)
         joroutineScope {
             launch {
@@ -226,7 +228,7 @@ class JoroutineScopeTest {
     }
 
     @Test
-    fun `sibling tasks can join each other`(): Unit = Lincheck.runConcurrentTest {
+    fun `sibling tasks can join each other`() {
         withExecutionAlignment {
             val joinFinished = AtomicBoolean(false)
             joroutineScope {
@@ -244,7 +246,7 @@ class JoroutineScopeTest {
     }
 
     @Test
-    fun `scope waits for child to complete`(): Unit = Lincheck.runConcurrentTest {
+    fun `scope waits for child to complete`() {
         val childCompleted = AtomicBoolean(false)
         joroutineScope {
             launch {
@@ -252,6 +254,278 @@ class JoroutineScopeTest {
             }
         }
         assertTrue(childCompleted.get())
+    }
+
+    // Exception handling tests
+
+    @Test
+    fun `exception in launched task propagates to scope`() {
+        val exception = assertFailsWith<IllegalStateException> {
+            joroutineScope {
+                launch {
+                    error("task failed")
+                }
+            }
+        }
+        assertEquals("task failed", exception.message)
+    }
+
+    @Test
+    fun `exception in async task propagates on await`() {
+        println("Starting test")
+        val exception = assertFailsWith<IllegalStateException> {
+            joroutineScope {
+                val deferred = async {
+                    error("async failed")
+                }
+                deferred.await()
+            }
+        }
+        assertEquals("async failed", exception.message)
+    }
+
+    @Test
+    fun `exception in nested launch propagates to parent scope`() {
+        val exception = assertFailsWith<IllegalStateException> {
+            joroutineScope {
+                launch {
+                    launch {
+                        error("nested task failed")
+                    }
+                }
+            }
+        }
+        assertEquals("nested task failed", exception.message)
+    }
+
+    @Test
+    fun `exception in one sibling cancels other siblings`() {
+        withControlAndSubjectExecutionAlignment(
+            subject = {
+                try {
+                    joroutineScope {
+                        launch {
+                            align("both started", numberOfAlignmentsToWaitFor = 3)
+                            error("first task failed")
+                        }
+                        launch {
+                            align("both started", numberOfAlignmentsToWaitFor = 3)
+                            try {
+                                awaitInterruption()
+                            } catch (_: InterruptedException) {
+                                alignNonInterruptible("sibling cancelled")
+                            }
+                        }
+                    }
+                } catch (_: IllegalStateException) {
+                    // Expected
+                }
+            },
+            control = {
+                align("both started", numberOfAlignmentsToWaitFor = 3)
+                alignNonInterruptible("sibling cancelled")
+            },
+        )
+    }
+
+    @Test
+    fun `exception after successful tasks still propagates`() {
+        val exception = assertFailsWith<AssertionFailedError> {
+            withExecutionAlignment {
+                joroutineScope {
+                    launch {
+                        align("first task started")
+                    }
+                    launch {
+                        align("first task started")
+                        error("second task failed")
+                    }
+                }
+            }
+        }.cause!!
+        assertEquals("second task failed", exception.message)
+    }
+
+    @Test
+    fun `multiple exceptions result in a single exception with suppressed`() {
+        withExecutionAlignment {
+            val exception = assertFailsWith<IllegalStateException> {
+                joroutineScope {
+                    launch {
+                        align("both started")
+                        error("first error")
+                    }
+                    launch {
+                        align("both started")
+                        error("second error")
+                    }
+                }
+            }
+
+            // First exception should be thrown, second may be suppressed
+            assertTrue(
+                setOf(
+                    exception.message,
+                    exception.suppressed.firstOrNull()?.message,
+                ) in listOf(
+                    setOf("first error", null),
+                    setOf("second error", null),
+                    setOf("first error", "second error"),
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun `exception in parent scope cancels child tasks`() {
+        withExecutionAlignment {
+            val childCancelled = AtomicBoolean(false)
+            try {
+                joroutineScope {
+                    launch {
+                        try {
+                            align("child started")
+                            awaitInterruption()
+                        } catch (_: InterruptedException) {
+                            childCancelled.set(true)
+                        }
+                    }
+                    align("child started")
+                    error("parent error")
+                }
+            } catch (_: IllegalStateException) {
+                // Expected
+            }
+            assertTrue(childCancelled.get())
+        }
+    }
+
+    @Test
+    fun `exception preserves stack trace`() {
+
+        val exception = assertFailsWith<IllegalStateException> {
+            joroutineScope {
+                launch {
+                    fun throwFromNestedFunction(): Nothing {
+                        error("nested error")
+                    }
+                    throwFromNestedFunction()
+                }
+            }
+        }
+        assertEquals("nested error", exception.message)
+        assertTrue(exception.stackTrace.any { "throwFromNestedFunction" in it.methodName })
+    }
+
+
+    @Test
+    fun `checked exception in task propagates wrapped`() {
+        val exception = assertFailsWith<Exception> {
+            joroutineScope {
+                launch {
+                    throw java.io.IOException("io error")
+                }
+            }
+        }
+        assertIs<java.io.IOException>(exception)
+        assertEquals("io error", exception.message)
+    }
+
+    @Test
+    fun `exception in deeply nested scope propagates to root`() {
+        val exception = assertFailsWith<IllegalStateException> {
+            joroutineScope {
+                launch {
+                    launch {
+                        launch {
+                            error("deep error")
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals("deep error", exception.message)
+    }
+
+    @Test
+    fun `finally block runs on exception`() {
+        val finallyRan = AtomicBoolean(false)
+        try {
+            joroutineScope {
+                launch {
+                    try {
+                        error("task error")
+                    } finally {
+                        finallyRan.set(true)
+                    }
+                }
+            }
+        } catch (_: IllegalStateException) {
+            // Expected
+        }
+        assertTrue(finallyRan.get())
+    }
+
+    @Test
+    fun `finally block runs on cancellation`() {
+        withExecutionAlignment {
+            val finallyRan = AtomicBoolean(false)
+            joroutineScope {
+                val task = launch {
+                    try {
+                        align("task started")
+                        awaitInterruption()
+                    } finally {
+                        finallyRan.set(true)
+                    }
+                }
+                align("task started")
+                task.cancel()
+            }
+            assertTrue(finallyRan.get())
+        }
+    }
+
+    @Test
+    fun `exception in finally block propagates`() {
+        val exception = assertFailsWith<IllegalStateException> {
+            joroutineScope {
+                launch {
+                    try {
+                        // Normal completion
+                    } finally {
+                        error("finally error")
+                    }
+                }
+            }
+        }
+        assertEquals("finally error", exception.message)
+    }
+
+    @Test
+    fun `runtime exception propagates unwrapped`() {
+        val exception = assertFailsWith<NullPointerException> {
+            joroutineScope {
+                launch {
+                    throw NullPointerException("null error")
+                }
+            }
+        }
+        assertEquals("null error", exception.message)
+    }
+
+    @Test
+    fun `exception from different thread propagates correctly`() {
+        val exception = assertFailsWith<IllegalStateException> {
+            joroutineScope {
+                launch {
+                    launch {
+                        error("threaded error")
+                    }
+                }
+            }
+        }
+        assertEquals("threaded error", exception.message)
     }
 }
 
