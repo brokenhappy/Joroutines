@@ -28,7 +28,6 @@ interface Strum<out T> {
     }
 }
 
-interface StructuredStreamElementPasser<T>: JoroutineScope {
 interface StructuredStreamElementPasser<T> {
     fun pass(element: T)
 }
@@ -128,30 +127,6 @@ fun <T> joroutineScopeInternal(
                                 decrementForkCounter()
                             }
                         }
-                    }
-                }
-
-                override fun <T> async(block: ThrowingFunction<in JoroutineScope, T>): DeferredTask<T> {
-                    val deferred = CompletableFuture<T>()
-                    val childTask = launch { scope ->
-                        try {
-                            deferred.complete(block.applyThrowing(scope))
-                        } catch (t: Throwable) {
-                            deferred.completeExceptionally(t)
-                            throw t
-                        }
-                    }
-                    return object : DeferredTask<T> {
-                        override fun join() {
-                            childTask.join()
-                        }
-
-                        override fun cancel() {
-                            childTask.cancel()
-                            deferred.cancel(/* mayInterruptIfRunning = */ true)
-                        }
-
-                        override fun await(): T = deferred.get()
                     }
                 }
             })
