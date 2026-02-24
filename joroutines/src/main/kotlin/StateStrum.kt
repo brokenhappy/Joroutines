@@ -7,10 +7,8 @@ import kotlin.contracts.contract
  * Similar to Kotlin's StateFlow.
  */
 interface StateStrum<out T> : Strum<T> {
-    /**
-     * Returns the current state value.
-     */
-    val value: T
+    /** Returns the current state value */
+    fun get(): T
 }
 
 /**
@@ -18,10 +16,8 @@ interface StateStrum<out T> : Strum<T> {
  * Similar to Kotlin's MutableStateFlow.
  */
 interface MutableStateStrum<T> : StateStrum<T> {
-    /** TODO: Replace with get() and set()
-     * Updates the state value.
-     */
-    override var value: T
+    /** Sets the current state value */
+    fun set(value: T)
 
     /**
      * Atomically compares the current value with [expect] and sets it to [update] if they are equal.
@@ -35,7 +31,7 @@ interface MutableStateStrum<T> : StateStrum<T> {
      */
     fun update(function: ThrowingFunction<T, T>) {
         while (true) {
-            val prevValue = value
+            val prevValue = get()
             val nextValue = function.apply(prevValue)
             if (compareAndSet(prevValue, nextValue)) return
         }
@@ -47,7 +43,7 @@ interface MutableStateStrum<T> : StateStrum<T> {
      */
     fun updateAndGet(function: ThrowingFunction<T, T>): T {
         while (true) {
-            val prevValue = value
+            val prevValue = get()
             val nextValue = function.apply(prevValue)
             if (compareAndSet(prevValue, nextValue)) return nextValue
         }
@@ -59,7 +55,7 @@ interface MutableStateStrum<T> : StateStrum<T> {
      */
     fun getAndUpdate(function: ThrowingFunction<T, T>): T {
         while (true) {
-            val prevValue = value
+            val prevValue = get()
             val nextValue = function.apply(prevValue)
             if (compareAndSet(prevValue, nextValue)) return prevValue
         }
@@ -70,7 +66,7 @@ interface MutableStateStrum<T> : StateStrum<T> {
 internal inline fun <T> MutableStateStrum<T>.kupdate(function: (T) -> T) {
     contract { callsInPlace(function, InvocationKind.AT_LEAST_ONCE) }
     while (true) {
-        val prevValue = value
+        val prevValue = get()
         if (compareAndSet(prevValue, function(prevValue))) return
     }
 }
@@ -87,7 +83,12 @@ internal inline fun <T> MutableStateStrum<T>.kupdate(function: (T) -> T) {
  */
 fun <T> MutableStateStrum(initialValue: T): MutableStateStrum<T> = object: MutableStateStrum<T>, FusableStructuredStream<T> {
     val delegate = StateStrumImpl(initialValue)
-    override var value: T by delegate::value
+
+    override fun get(): T = delegate.value
+    override fun set(value: T) {
+        delegate.value = value
+    }
+
     override fun compareAndSet(expect: T, update: T): Boolean = delegate.compareAndSet(expect, update)
 
     override fun forEach(consumer: ThrowingConsumer<in T>) {
