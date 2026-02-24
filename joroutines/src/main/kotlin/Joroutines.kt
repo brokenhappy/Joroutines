@@ -247,17 +247,16 @@ private val StopSignal = Symbol("StopSignal")
 private val NullSignal = Symbol("NullSignal")
 
 internal interface FusableStructuredStream<T> {
-    fun addCapacity(capacity: Int): Strum<T>
+    fun fuseBuffered(capacity: Int, overflowPolicy: ChannelOverflowPolicy): Strum<T>
 }
 
 private class QueueBackedStructuredStream<T>(
     private val producer: ThrowingConsumer<StructuredStreamElementPasser<T>>,
     private val capacity: Int,
+    private val overflowPolicy: ChannelOverflowPolicy
 ): Strum<T>, FusableStructuredStream<T> {
-    override fun addCapacity(capacity: Int): Strum<T> = when (capacity) {
-        0 -> this
-        else -> QueueBackedStructuredStream(producer, this.capacity + capacity)
-    }
+    override fun fuseBuffered(capacity: Int, overflowPolicy: ChannelOverflowPolicy): Strum<T> =
+        QueueBackedStructuredStream(producer, this.capacity + capacity, overflowPolicy)
 
     override fun forEach(consumer: ThrowingConsumer<in T>) {
         strumInternal(
@@ -349,8 +348,8 @@ interface MutableSharedStrum<T>: SharedStrum<T> {
     /**
      * Emits a [value] to this shared strum, blocking on buffer overflow.
      *
-     * This call can block only when the [BufferOverflow] strategy is
-     * [Block][BufferOverflow.Block] **and** there are subscribers collecting this shared strum.
+     * This call can block only when the [ChannelOverflowPolicy] strategy is
+     * [Block][ChannelOverflowPolicy.Block] **and** there are subscribers collecting this shared strum.
      *
      * If there are no subscribers, the buffer is not used.
      * Instead, the most recently emitted value is simply stored into
@@ -369,8 +368,8 @@ interface MutableSharedStrum<T>: SharedStrum<T> {
      * emitted successfully (see below). When this function returns `false`, it means that a call to a plain [emit]
      * function would block until there is buffer space available.
      *
-     * This call can return `false` only when the [BufferOverflow] strategy is
-     * [Block][BufferOverflow.Block] **and** there are subscribers collecting this shared strum.
+     * This call can return `false` only when the [ChannelOverflowPolicy] strategy is
+     * [Block][ChannelOverflowPolicy.Block] **and** there are subscribers collecting this shared strum.
      *
      * If there are no subscribers, the buffer is not used.
      * Instead, the most recently emitted value is simply stored into
@@ -391,9 +390,9 @@ interface MutableSharedStrum<T>: SharedStrum<T> {
  * @param replay the number of values replayed to new subscribers (cannot be negative, defaults to zero).
  * @param extraBufferCapacity the number of values buffered in addition to `replay`.
  *   [emit][MutableSharedStrum.emit] does not block while there is a buffer space remaining (optional, cannot be negative, defaults to zero).
- * @param onBufferOverflow configures an [emit][MutableSharedStrum.emit] action on buffer overflow. Optional, defaults to
- *   [blocking][BufferOverflow.Block] attempts to emit a value.
- *   Values other than [BufferOverflow.Block] are supported only when `replay > 0` or `extraBufferCapacity > 0`.
+ * @param onChannelOverflow configures an [emit][MutableSharedStrum.emit] action on buffer overflow. Optional, defaults to
+ *   [blocking][ChannelOverflowPolicy.Block] attempts to emit a value.
+ *   Values other than [ChannelOverflowPolicy.Block] are supported only when `replay > 0` or `extraBufferCapacity > 0`.
  *   **Buffer overflow can happen only when there is at least one subscriber that is not ready to accept
  *   the new value.** In the absence of subscribers only the most recent [replay] values are stored and
  *   the buffer overflow behavior is never triggered and has no effect.
@@ -402,18 +401,18 @@ interface MutableSharedStrum<T>: SharedStrum<T> {
 fun <T> MutableSharedStrum(
     replay: Int = 0,
     extraBufferCapacity: Int = 0,
-    onBufferOverflow: BufferOverflow = BufferOverflow.Block,
+    onChannelOverflow: ChannelOverflowPolicy = ChannelOverflowPolicy.Block,
 ): MutableSharedStrum<T> {
     require(replay >= 0) { "replay cannot be negative, but was $replay" }
     require(extraBufferCapacity >= 0) { "extraBufferCapacity cannot be negative, but was $extraBufferCapacity" }
-    require(replay > 0 || extraBufferCapacity > 0 || onBufferOverflow == BufferOverflow.Block) {
-        "replay or extraBufferCapacity must be positive with non-default onBufferOverflow strategy $onBufferOverflow"
+    require(replay > 0 || extraBufferCapacity > 0 || onChannelOverflow == ChannelOverflowPolicy.Block) {
+        "replay or extraBufferCapacity must be positive with non-default onChannelOverflow strategy $onChannelOverflow"
     }
     val bufferCapacity0 = replay + extraBufferCapacity
     val bufferCapacity = if (bufferCapacity0 < 0) Int.MAX_VALUE else bufferCapacity0 // coerce to MAX_VALUE on overflow
     return object: MutableSharedStrum<T> //, FusableStructuredStream<T> TODO: Implement
     {
-        val delegate = SharedStrumImpl<T>(replay, bufferCapacity, onBufferOverflow)
+        val delegate = SharedStrumImpl<T>(replay, bufferCapacity, onChannelOverflow)
 
         override fun tryEmit(value: T): Boolean = delegate.tryEmit(value)
 
@@ -426,7 +425,7 @@ fun <T> MutableSharedStrum(
         }
 
 //        override fun addCapacity(capacity: Int): Strum<T> {
-//            return fuseSharedStrum(capacity, onBufferOverflow)
+//            return fuseSharedStrum(capacity, onChannelOverflow)
 //        }
     }
 }

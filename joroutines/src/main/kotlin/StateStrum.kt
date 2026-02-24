@@ -85,7 +85,7 @@ fun <T> MutableStateStrum(initialValue: T): MutableStateStrum<T> = object: Mutab
         delegate.forEach(consumer)
     }
 
-    override fun addCapacity(capacity: Int): Strum<T> = fuseStateStrum(capacity)
+    override fun fuseBuffered(capacity: Int, overflowPolicy: ChannelOverflowPolicy): Strum<T> = fuseStateStrum(capacity)
 }
 
 internal fun <T> StateStrum<T>.fuseStateStrum(

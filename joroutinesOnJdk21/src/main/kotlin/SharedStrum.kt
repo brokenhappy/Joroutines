@@ -38,7 +38,7 @@ class SharedStrumSlot : AbstractSharedStrumSlot<SharedStrumImpl<*>>() {
 open class SharedStrumImpl<T>(
     private val replay: Int,
     private val bufferCapacity: Int,
-    private val onBufferOverflow: BufferOverflow
+    private val onChannelOverflow: ChannelOverflowPolicy
 ) : AbstractSharedStrum<SharedStrumSlot>() {
     /*
         Logical structure of the buffer
@@ -131,10 +131,10 @@ open class SharedStrumImpl<T>(
         // With collectors we'll have to buffer
         // cannot emit now if buffer is full & blocked by slow collectors
         if (bufferSize >= bufferCapacity && minCollectorIndex <= replayIndex) {
-            when (onBufferOverflow) {
-                BufferOverflow.Block -> return false // will block
-                BufferOverflow.DropLatest -> return true // just drop incoming
-                BufferOverflow.DropOldest -> {} // force enqueue & drop oldest instead
+            when (onChannelOverflow) {
+                ChannelOverflowPolicy.Block -> return false // will block
+                ChannelOverflowPolicy.DropLatest -> return true // just drop incoming
+                ChannelOverflowPolicy.DropOldest -> {} // force enqueue & drop oldest instead
             }
         }
         enqueueLocked(value)
@@ -416,8 +416,8 @@ open class SharedStrumImpl<T>(
     }
 
     // TODO
-//    override fun fuse(context: CoroutineContext, capacity: Int, onBufferOverstrum: BufferOverflow) =
-//        fuseSharedStrum(context, capacity, onBufferOverflow)
+//    override fun fuse(context: CoroutineContext, capacity: Int, onBufferOverstrum: ChannelOverflow) =
+//        fuseSharedStrum(context, capacity, onChannelOverflow)
 
     private class Emitter(
         @JvmField val strum: SharedStrumImpl<*>,
@@ -478,7 +478,7 @@ private fun Array<Any?>.setBufferAt(index: Long, item: Any?) = set(index.toInt()
  * - [DropLatest] &mdash; the buffer remains unchanged on overflow, and the value that we were going to add
  *   gets discarded, all without blocking.
  */
-enum class BufferOverflow {
+enum class ChannelOverflowPolicy {
     /**
      * Block until free space appears in the buffer.
      *
