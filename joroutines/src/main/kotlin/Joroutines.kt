@@ -347,13 +347,8 @@ open class ProofYouCalledPass private constructor() {
     internal object Instance: ProofYouCalledPass()
 }
 
-internal class Symbol(private val name: String) {
-    override fun toString(): String = name
-}
-
 private val CancelledBeforeStarted = Symbol("CancelledBeforeStarted")
 internal val StopSignal = Symbol("StopSignal")
-private val NullSignal = Symbol("NullSignal")
 
 internal interface FusableStructuredStream<T> {
     fun fuseBuffered(capacity: Int, overflowPolicy: ChannelOverflowPolicy): Strum<T>

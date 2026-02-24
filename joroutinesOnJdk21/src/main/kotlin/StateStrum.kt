@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 import java.util.function.Consumer
 
-internal class Symbol(private val name: String) {
+class Symbol(private val name: String) {
     override fun toString(): String = name
 
     @Suppress("UNCHECKED_CAST", "NOTHING_TO_INLINE")
@@ -19,7 +19,7 @@ internal class Symbol(private val name: String) {
 
 private val None = Symbol("NONE")
 private val Pending = Symbol("PENDING")
-val Null: Any = Symbol("NONE")
+val Null = Symbol("NONE")
 
 // StateStrum slots are allocated for its collectors
 class StateStrumSlot : AbstractSharedStrumSlot<StateStrumImpl<*>>() {
