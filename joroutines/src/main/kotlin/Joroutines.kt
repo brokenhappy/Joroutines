@@ -32,7 +32,20 @@ interface StructuredStreamElementPasser<T> {
     fun pass(element: T)
 }
 
-fun <T> strum(producer: ThrowingConsumer<StructuredStreamElementPasser<T>>): Strum<T> = RendezvousStructuredStream(producer)
+fun <T> strum(producer: ThrowingConsumer<StructuredStreamElementPasser<T>>): Strum<T> = object: Strum<T> {
+    override fun forEach(consumer: ThrowingConsumer<in T>) {
+        val thread = Thread.currentThread()
+        producer.acceptThrowing(object: StructuredStreamElementPasser<T> {
+            override fun pass(element: T) {
+                if (thread !== Thread.currentThread()) throw IllegalStateException("""
+                    |Illegal thread for passing elements.
+                    |${wrongThreadMessage(consumerThread = thread, alternativeFunctionName = "channelStrum")}
+                """.trimMargin())
+                consumer.acceptThrowing(element)
+            }
+        })
+    }
+}
 fun <T> channelStrum(producer: ThrowingConsumer<StructuredStreamElementPasser<T>>): Strum<T> =
     ChannelBackedStructuredStream(producer, 64, overflowPolicy = ChannelOverflowPolicy.Block)
 
@@ -179,6 +192,32 @@ private val Done = Symbol("Done")
 private val Initial = Symbol("Initial")
 
 fun <T> resource(resourceProducer: ThrowingFunction<ResourcePasser<T>, ProofYouCalledPass>): Resource<T> = object : Resource<T> {
+    override fun <R> use(consumer: ThrowingFunction<in T, R>): R {
+        val thread = Thread.currentThread()
+        var result: Any? = Initial
+        resourceProducer.applyThrowing(object : ResourcePasser<T> {
+            override fun pass(resource: T): ProofYouCalledPass =
+                if (thread != Thread.currentThread()) throw IllegalStateException("""
+                    |Illegal thread for passing resource.
+                    |${wrongThreadMessage(consumerThread = thread, alternativeFunctionName = "threadCrossingResource")}
+                """.trimMargin())
+                else if (result !== Initial) throw IllegalStateException("""
+                    Resources must be produced (by calling pass) only once.
+                    The second resource you tried to pass was:
+                    $resource
+                """.trimIndent())
+                else {
+                    result = consumer.applyThrowing(resource)
+                    ProofYouCalledPass.Instance
+                }
+        })
+        if (result == Initial) throw IllegalStateException("`resource` producer MUST call `pass`")
+        @Suppress("UNCHECKED_CAST")
+        return result as R
+    }
+}
+
+fun <T> threadCrossingResource(resourceProducer: ThrowingFunction<ResourcePasser<T>, ProofYouCalledPass>): Resource<T> = object : Resource<T> {
     override fun <R> use(consumer: ThrowingFunction<in T, R>): R = joroutineScope { scope ->
         /** [Initial] | [Thread] of consumer | [T] */
         val stateOne: AtomicReference<Any?> = AtomicReference(Initial)
@@ -189,7 +228,7 @@ fun <T> resource(resourceProducer: ThrowingFunction<ResourcePasser<T>, ProofYouC
                 override fun pass(resource: T): ProofYouCalledPass {
                     val producerThread = Thread.currentThread()
                     if (!stateTwo.compareAndSet(Initial, producerThread)) throw IllegalStateException("""
-                        Resources must emit only once.
+                        Resources must be produced (by calling pass) only once.
                         The current state is:
                         ${stateOne.get()}
                         And now you are trying to pass:
