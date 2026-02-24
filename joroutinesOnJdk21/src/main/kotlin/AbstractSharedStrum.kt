@@ -82,7 +82,7 @@ abstract class AbstractSharedStrum<S : AbstractSharedStrumSlot<*>> {
     }
 }
 
-internal fun Thread.unpark() {
+fun Thread.unpark() {
     LockSupport.unpark(this)
 }
 

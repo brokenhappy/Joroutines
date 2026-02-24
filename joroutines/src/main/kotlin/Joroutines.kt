@@ -35,20 +35,20 @@ interface StructuredStreamElementPasser<T> {
 
 fun <T> strum(producer: ThrowingConsumer<StructuredStreamElementPasser<T>>): Strum<T> = RendezvousStructuredStream(producer)
 fun <T> channelStrum(producer: ThrowingConsumer<StructuredStreamElementPasser<T>>): Strum<T> =
-    QueueBackedStructuredStream(producer, 64)
+    ChannelBackedStructuredStream(producer, 64, overflowPolicy = ChannelOverflowPolicy.Block)
 
 interface Resource<out T> {
     fun <R> use(consumer: ThrowingFunction<in T, R>): R
 }
 
-interface ResourcePasser<T>: JoroutineScope {
+interface ResourcePasser<T> {
     /** Passes the resource produced by a producer to a resource consumer */
     fun pass(resource: T): ProofYouCalledPass
 }
 
 interface JoroutineScope {
-    fun launch(block: ThrowingConsumer<in JoroutineScope>): StructuredTask
-    fun <T> async(block: ThrowingFunction<in JoroutineScope, T>): DeferredTask<T>
+    fun launch(block: ThrowingRunnable): StructuredTask
+    fun <T> async(block: ThrowingSupplier<T>): DeferredTask<T> = joroutineScopeDefaultAsyncImplementation(block)
 }
 
 interface StructuredTask {
@@ -239,91 +239,42 @@ open class ProofYouCalledPass private constructor() {
     internal object Instance: ProofYouCalledPass()
 }
 
-private class Symbol(private val name: String) {
+internal class Symbol(private val name: String) {
     override fun toString(): String = name
 }
 
 private val CancelledBeforeStarted = Symbol("CancelledBeforeStarted")
-private val StopSignal = Symbol("StopSignal")
+internal val StopSignal = Symbol("StopSignal")
 private val NullSignal = Symbol("NullSignal")
 
 internal interface FusableStructuredStream<T> {
     fun fuseBuffered(capacity: Int, overflowPolicy: ChannelOverflowPolicy): Strum<T>
 }
 
-private class QueueBackedStructuredStream<T>(
+private class ChannelBackedStructuredStream<T>(
     private val producer: ThrowingConsumer<StructuredStreamElementPasser<T>>,
     private val capacity: Int,
     private val overflowPolicy: ChannelOverflowPolicy
 ): Strum<T>, FusableStructuredStream<T> {
     override fun fuseBuffered(capacity: Int, overflowPolicy: ChannelOverflowPolicy): Strum<T> =
-        QueueBackedStructuredStream(producer, this.capacity + capacity, overflowPolicy)
+        ChannelBackedStructuredStream(producer, this.capacity + capacity, overflowPolicy)
 
     override fun forEach(consumer: ThrowingConsumer<in T>) {
-        strumInternal(
-            producer,
-            consumer,
-            createTransferQueue = { SynchronousQueue() },
-            putInTransferQueue = { it, item -> it.put(item) },
-            takeFromTransferQueue = { it.take() },
-            createFinishSignal = { }, // Don't await finishing of consumer
-            acquireFinishSignal = { }, // Don't await finishing of consumer
-            releaseFinishSignal = { }, // Don't await finishing of consumer
-        )
-    }
-}
-
-private class RendezvousStructuredStream<T>(
-    private val producer: ThrowingConsumer<StructuredStreamElementPasser<T>>,
-): Strum<T>, FusableStructuredStream<T> {
-    override fun addCapacity(capacity: Int): Strum<T> =
-        if (capacity == 0) this else QueueBackedStructuredStream(producer, capacity)
-
-    override fun forEach(consumer: ThrowingConsumer<in T>) {
-        strumInternal(
-            producer,
-            consumer,
-            createTransferQueue = { SynchronousQueue() },
-            putInTransferQueue = { it, item -> it.put(item) },
-            takeFromTransferQueue = { it.take() },
-            createFinishSignal = { Semaphore(0) },
-            acquireFinishSignal = { it.acquire() },
-            releaseFinishSignal = { it.release() },
-        )
-    }
-}
-
-private inline fun <T, TransferQueue : Queue<Any>, FinishSignal> strumInternal(
-    producer: ThrowingConsumer<StructuredStreamElementPasser<T>>,
-    consumer: ThrowingConsumer<in T>,
-    crossinline createTransferQueue: () -> TransferQueue,
-    crossinline putInTransferQueue: (TransferQueue, Any) -> Unit,
-    crossinline takeFromTransferQueue: (TransferQueue) -> Any,
-    crossinline createFinishSignal: () -> FinishSignal,
-    crossinline acquireFinishSignal: (FinishSignal) -> Unit,
-    crossinline releaseFinishSignal: (FinishSignal) -> Unit,
-) {
-    joroutineScope { scope ->
-        val itemTransferQueue = createTransferQueue()
-        val finishSignal = createFinishSignal()
-        scope.launch { childScope ->
-            try {
-                producer.acceptThrowing(object : StructuredStreamElementPasser<T>, JoroutineScope by childScope {
-                    override fun pass(element: T) {
-                        putInTransferQueue(itemTransferQueue, element ?: NullSignal)
-                        acquireFinishSignal(finishSignal)
-                    }
-                })
-            } finally {
-                putInTransferQueue(itemTransferQueue, StopSignal)
+        joroutineScope { scope ->
+            val itemTransferQueue = Channel.create<T>(capacity, overflowPolicy)
+            scope.launch {
+                try {
+                    producer.acceptThrowing(object : StructuredStreamElementPasser<T> {
+                        override fun pass(element: T) {
+                            itemTransferQueue.send(element)
+                        }
+                    })
+                } finally {
+                    itemTransferQueue.close()
+                }
             }
-        }
 
-        while (true) {
-            val item = takeFromTransferQueue(itemTransferQueue)
-            if (item === StopSignal) break
-            consumer.accept(item.takeUnless { it === NullSignal } as T)
-            releaseFinishSignal(finishSignal)
+            itemTransferQueue.strum().forEach(consumer)
         }
     }
 }

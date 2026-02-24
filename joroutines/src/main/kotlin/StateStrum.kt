@@ -66,6 +66,15 @@ interface MutableStateStrum<T> : StateStrum<T> {
     }
 }
 
+@OptIn(ExperimentalContracts::class)
+internal inline fun <T> MutableStateStrum<T>.kupdate(function: (T) -> T) {
+    contract { callsInPlace(function, InvocationKind.AT_LEAST_ONCE) }
+    while (true) {
+        val prevValue = value
+        if (compareAndSet(prevValue, function(prevValue))) return
+    }
+}
+
 ///**
 // * Creates a MutableSharedStrum with an optional replay buffer.
 // * @param replay The number of values to replay to new collectors (default: 0)

@@ -1,11 +1,19 @@
 
-import Channel.Factory.BUFFERED
-import Channel.Factory.CONFLATED
+import com.softwaremill.jox.ChannelDone
+import com.softwaremill.jox.ChannelError
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.LockSupport
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+import kotlin.contracts.ExperimentalContracts
+import kotlin.contracts.InvocationKind
+import kotlin.contracts.contract
+import com.softwaremill.jox.Channel as JoxChannel
 
 interface SendChannel<in E> {
     fun send(element: E)
-    fun close(cause: Throwable? = null): Boolean
-    fun invokeOnClose(handler: (cause: Throwable?) -> Unit)
+    fun close(cause: Throwable?): Boolean
+    fun close(): Boolean = close(null)
 }
 
 /**
@@ -15,246 +23,275 @@ interface SendChannel<in E> {
  */
 interface ReceiveChannel<out E> {
     fun receive(): E
-    fun cancel()
-}
-
-interface Channel<E> : SendChannel<E>, ReceiveChannel<E> {
-    /**
-     * Constants for the channel factory function `Channel()`.
-     */
-    companion object Factory {
-        /**
-         * An unlimited buffer capacity.
-         *
-         * `Channel(UNLIMITED)` creates a channel with an unlimited buffer, which never blocks the sender.
-         * The total amount of elements that can be sent to the channel is limited only by the available memory.
-         *
-         * If [BufferOverflow] is specified for the channel, it is completely ignored,
-         * as the channel never blocks the sender.
-         *
-         * ```
-         * val channel = Channel<Int>(Channel.UNLIMITED)
-         * repeat(1000) {
-         *    channel.trySend(it)
-         * }
-         * repeat(1000) {
-         *    check(channel.tryReceive().getOrNull() == it)
-         * }
-         * ```
-         */
-        const val UNLIMITED: Int = Int.MAX_VALUE
-
-        /**
-         * The zero buffer capacity.
-         *
-         * For the default [BufferOverflow] value of [BufferOverflow.Block],
-         * `Channel(RENDEZVOUS)` creates a channel without a buffer.
-         * An element is transferred from the sender to the receiver only when [send] and [receive] invocations meet
-         * in time (that is, they _rendezvous_),
-         * so [send] blocks until another coroutine invokes [receive],
-         * and [receive] blocks until another coroutine invokes [send].
-         *
-         * If a different [BufferOverflow] is specified,
-         * `Channel(RENDEZVOUS)` creates a channel with a buffer of size 1:
-         *
-         * ```
-         * val channel = Channel<Int>(0, onBufferOverflow = BufferOverflow.DropOldest)
-         * // None of the calls block, since the buffer overflow strategy is not Block
-         * channel.send(1)
-         * channel.send(2)
-         * channel.send(3)
-         * check(channel.receive() == 3)
-         * ```
-         */
-        const val RENDEZVOUS: Int = 0
-
-        /**
-         * A single-element buffer with conflating behavior.
-         *
-         * Specifying [CONFLATED] as the capacity in the `Channel(...)` factory function is equivalent to
-         * creating a channel with a buffer of size 1 and a [BufferOverflow] strategy of [BufferOverflow.DropOldest]:
-         * `Channel(1, onBufferOverflow = BufferOverflow.DropOldest)`.
-         * Such a channel buffers at most one element and conflates all subsequent `send` and `trySend` invocations
-         * so that the receiver always gets the last element sent, **losing** the previously sent elements:
-         * see the "Undelivered elements" section in the [Channel] documentation.
-         * [Sending][send] to this channel never blocks, and [trySend] always succeeds.
-         *
-         * ```
-         * val channel = Channel<Int>(Channel.CONFLATED)
-         * channel.send(1)
-         * channel.send(2)
-         * channel.send(3)
-         * check(channel.receive() == 3)
-         * ```
-         *
-         * Specifying a [BufferOverflow] other than [BufferOverflow.Block] is not allowed with [CONFLATED], and
-         * an [IllegalArgumentException] is thrown if such a combination is used.
-         * For creating a conflated channel that instead keeps the existing element in the channel and throws out
-         * the new one, use `Channel(1, onBufferOverflow = BufferOverflow.DropLatest)`.
-         */
-        const val CONFLATED: Int = -1
-
-        /**
-         * A channel capacity marker that is substituted by the default buffer capacity.
-         *
-         * When passed as a parameter to the `Channel(...)` factory function, the default buffer capacity is used.
-         * For [BufferOverflow.Block] (the default buffer overflow strategy), the default capacity is 64,
-         * but on the JVM it can be overridden by setting the [DEFAULT_BUFFER_PROPERTY_NAME] system property.
-         * The overridden value is used for all channels created with a default buffer capacity,
-         * including those created in third-party libraries.
-         *
-         * ```
-         * val channel = Channel<Int>(Channel.BUFFERED)
-         * repeat(100) {
-         *     channel.trySend(it)
-         * }
-         * channel.close()
-         * // The check can fail if the default buffer capacity is changed
-         * check(channel.toList() == (0..<64).toList())
-         * ```
-         *
-         * If a different [BufferOverflow] is specified, `Channel(BUFFERED)` creates a channel with a buffer of size 1:
-         *
-         * ```
-         * val channel = Channel<Int>(Channel.BUFFERED, onBufferOverflow = BufferOverflow.DropOldest)
-         * channel.send(1)
-         * channel.send(2)
-         * channel.send(3)
-         * channel.close()
-         * check(channel.toList() == listOf(3))
-         * ```
-         */
-        const val BUFFERED: Int = -2
-
-        // only for internal use, cannot be used with Channel(...)
-        internal const val OPTIONAL_CHANNEL = -3
-
-        /**
-         * Name of the JVM system property for the default channel capacity (64 by default).
-         *
-         * See [BUFFERED] for details on how this property is used.
-         *
-         * Setting this property affects the default channel capacity for channel constructors,
-         * channel-backed coroutines and flow operators that imply channel usage,
-         * including ones defined in 3rd-party libraries.
-         *
-         * Usage of this property is highly discouraged and is intended to be used as a last-ditch effort
-         * as an immediate measure for hot fixes and duct-taping.
-         */
-        const val DEFAULT_BUFFER_PROPERTY_NAME: String = "kotlinx.coroutines.channels.defaultBuffer"
-
-//        internal val CHANNEL_DEFAULT_CAPACITY = systemProp(DEFAULT_BUFFER_PROPERTY_NAME,
-//            64, 1, UNLIMITED - 1
-//        )
+    fun close(cause: Throwable?): Boolean
+    fun strum(): Strum<E> = strum { producer ->
+        try {
+            while (true) {
+                producer.pass(receive())
+            }
+        } catch (_: Channel.ChannelClosedException) {
+            // No problem, let's finish up!
+        }
     }
 }
 
-///**
-// * Creates a channel. See the [Channel] interface documentation for details.
-// *
-// * This function is the most flexible way to create a channel.
-// * It allows specifying the channel's capacity, buffer overflow strategy, and an optional function to call
-// * to handle undelivered elements.
-// *
-// * ```
-// * val allocatedResources = HashSet<Int>()
-// * // An autocloseable resource that must be closed when it is no longer needed
-// * class Resource(val id: Int): AutoCloseable {
-// *     init {
-// *         allocatedResources.add(id)
-// *     }
-// *     override fun close() {
-// *         allocatedResources.remove(id)
-// *     }
-// * }
-// * // A channel with a 15-element buffer that drops the oldest element on buffer overflow
-// * // and closes the elements that were not delivered to the consumer
-// * val channel = Channel<Resource>(
-// *     capacity = 15,
-// *     onBufferOverflow = BufferOverflow.DropOldest,
-// *     onUndeliveredElement = { element -> element.close() }
-// * )
-// * // A sender's view of the channel
-// * val sendChannel: SendChannel<Resource> = channel
-// * repeat(100) {
-// *     sendChannel.send(Resource(it))
-// * }
-// * sendChannel.close()
-// * // A receiver's view of the channel
-// * val receiveChannel: ReceiveChannel<Resource> = channel
-// * val receivedResources = receiveChannel.toList()
-// * // Check that the last 15 sent resources were received
-// * check(receivedResources.map { it.id } == (85 until 100).toList())
-// * // Close the resources that were successfully received
-// * receivedResources.forEach { it.close() }
-// * // The dropped resources were closed by the channel itself
-// * check(allocatedResources.isEmpty())
-// * ```
-// *
-// * For a full explanation of every parameter and their interaction, see the [Channel] interface documentation.
-// *
-// * @param capacity either a positive channel capacity or one of the constants defined in [Channel.Factory].
-// *   See the "Channel capacity" section in the [Channel] documentation.
-// * @param onBufferOverflow configures an action on buffer overflow.
-// *   See the "Buffer overflow" section in the [Channel] documentation.
-// * @param onUndeliveredElement a function that is called when element was sent but was not delivered to the consumer.
-// *   See the "Undelivered elements" section in the [Channel] documentation.
-// * @throws IllegalArgumentException when [capacity] < -2
-// */
-//fun <E> Channel(
-//    capacity: Int = RENDEZVOUS,
-//    onBufferOverflow: BufferOverflow = BufferOverflow.Suspend,
-//    onUndeliveredElement: ((E) -> Unit)? = null
-//): Channel<E> =
-//    when (capacity) {
-//        RENDEZVOUS -> {
-//            if (onBufferOverflow == BufferOverflow.Suspend)
-//                BufferedChannel(RENDEZVOUS, onUndeliveredElement) // an efficient implementation of rendezvous channel
-//            else
-//                ConflatedBufferedChannel(1, onBufferOverflow, onUndeliveredElement) // support buffer overflow with buffered channel
-//        }
-//        CONFLATED -> {
-//            require(onBufferOverflow == BufferOverflow.Suspend) {
-//                "CONFLATED capacity cannot be used with non-default onBufferOverflow"
-//            }
-//            ConflatedBufferedChannel(1, BufferOverflow.DropOldest, onUndeliveredElement)
-//        }
-//        UNLIMITED -> BufferedChannel(UNLIMITED, onUndeliveredElement) // ignores onBufferOverflow: it has buffer, but it never overflows
-//        BUFFERED -> { // uses default capacity with Suspend
-//            if (onBufferOverflow == BufferOverflow.Suspend) BufferedChannel(CHANNEL_DEFAULT_CAPACITY, onUndeliveredElement)
-//            else ConflatedBufferedChannel(1, onBufferOverflow, onUndeliveredElement)
-//        }
-//        else -> {
-//            if (onBufferOverflow === BufferOverflow.Suspend) BufferedChannel(capacity, onUndeliveredElement)
-//            else ConflatedBufferedChannel(capacity, onBufferOverflow, onUndeliveredElement)
-//        }
-//    }
+interface Channel<E> : SendChannel<E>, ReceiveChannel<E> {
+    class ChannelClosedException(cause: Throwable?) : RuntimeException("Channel finished", cause)
+    companion object {
+        @JvmStatic
+        fun <T> create(capacity: Int): Channel<T> {
+            require(capacity >= 0) { "Channel capacity must be non-negative, but was $capacity" }
+            return create(capacity, ChannelOverflowPolicy.Block)
+        }
 
-/**
- * Indicates an attempt to [send][SendChannel.send] to a [closed-for-sending][SendChannel.isClosedForSend] channel
- * that was [closed][SendChannel.close] without a cause.
- *
- * If a cause was provided, that cause is thrown from [send][SendChannel.send] instead of this exception.
- * In particular, if the channel was closed because it was [cancelled][ReceiveChannel.cancel],
- * this exception will never be thrown: either the `cause` of the cancellation is thrown,
- * or a new [CancellationException] gets constructed to be thrown from [SendChannel.send].
- *
- * This exception is a subclass of [IllegalStateException], because the sender should not attempt to send to a closed
- * channel after it itself has [closed][SendChannel.close] it, and indicates an error on the part of the programmer.
- * Usually, this exception can be avoided altogether by restructuring the code.
- */
-class ClosedSendChannelException(message: String?) : IllegalStateException(message)
+        @JvmStatic
+        fun <T> create(): Channel<T> = create(64)
 
-/**
- * Indicates an attempt to [receive][ReceiveChannel.receive] from a
- * [closed-for-receiving][ReceiveChannel.isClosedForReceive] channel
- * that was [closed][SendChannel.close] without a cause.
- *
- * If a clause was provided, that clause is thrown from [receive][ReceiveChannel.receive] instead of this exception.
- * In particular, if the channel was closed because it was [cancelled][ReceiveChannel.cancel],
- * this exception will never be thrown: either the `cause` of the cancellation is thrown,
- * or a new [CancellationException] gets constructed to be thrown from [ReceiveChannel.receive].
- *
- * This exception is a subclass of [NoSuchElementException] to be consistent with plain collections.
- */
-class ClosedReceiveChannelException(message: String?) : NoSuchElementException(message)
+        @JvmStatic
+        fun <T> create(capacity: Int, overflowPolicy: ChannelOverflowPolicy): Channel<T> = when (overflowPolicy) {
+            ChannelOverflowPolicy.Block -> JoxChannelBackedImpl(capacity)
+            else if (capacity < 1) -> throw IllegalStateException("" +
+                "For unlimited capacity or Rendezvous behavior, it does not make sense to specify an overflow policy."
+            )
+            ChannelOverflowPolicy.DropOldest if (capacity == 1) -> SingleCapacityDropOldestChannel()
+            else -> DropOldestOrLatestChannel(capacity, overflowPolicy)
+        }
+
+        @JvmStatic
+        fun <T> rendezvous(): Channel<T> = create(0)
+
+        @JvmStatic
+        fun <T> unlimited(): Channel<T> = JoxChannelBackedImpl(joxUnlimitedCapacity)
+    }
+}
+
+private const val joxUnlimitedCapacity = -1
+
+private class JoxChannelBackedImpl<T>(capacity: Int): Channel<T> {
+    val delegate: JoxChannel<Any?> = JoxChannel.newBufferedChannel(capacity)
+
+    override fun send(element: T) {
+        when (val result = delegate.sendOrClosed(element ?: Null)) {
+            null -> { /* Success! */ }
+            is ChannelDone -> throw Channel.ChannelClosedException(null)
+            is ChannelError -> throw result.cause
+            else -> throw IllegalStateException("Channel closed for unknown reason")
+        }
+    }
+
+    override fun close(cause: Throwable?): Boolean = delegate.errorOrClosed(cause) == null
+
+    @Suppress("UNCHECKED_CAST")
+    override fun receive(): T = receiveOrWhenDone { throw Channel.ChannelClosedException(null) }
+
+    override fun strum(): Strum<T> = strum { producer ->
+        while (true) {
+            producer.pass(receiveOrWhenDone { break })
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private inline fun receiveOrWhenDone(actionToDoWhenDone: () -> Nothing): T =
+        when (val result = delegate.receiveOrClosed()) {
+            is ChannelDone -> actionToDoWhenDone()
+            is ChannelError -> throw result.cause
+            else -> result.takeUnless { it === Null } as T
+        }
+}
+
+private val Empty = Symbol("Empty")
+
+/** Optimized [ChannelOverflowPolicy.DropOldest] Channel with capacity = 1 */
+private class SingleCapacityDropOldestChannel<T>: Channel<T> {
+    private class ExceptionThrown(val cause: Throwable)
+    private val state = AtomicReference<Any?/** [T] | [Empty] | [Thread] | [StopSignal] | [ExceptionThrown] */>(Empty)
+
+    override fun send(element: T) {
+        var threadToUnpark: Thread? = null
+        state.update {
+            when {
+                it is ExceptionThrown -> throw it.cause
+                it === StopSignal -> throw Channel.ChannelClosedException(null)
+                else -> {
+                    threadToUnpark = it as? Thread
+                    element
+                }
+            }
+        }
+        threadToUnpark?.unpark()
+    }
+
+    override fun close(cause: Throwable?): Boolean {
+        var threadToUnpark: Thread? = null
+        var wasStopped: Boolean
+        state.update {
+            if (it is ExceptionThrown) throw it.cause
+            threadToUnpark = it as? Thread
+            wasStopped = it === StopSignal
+            StopSignal
+        }
+        threadToUnpark?.unpark()
+        return wasStopped
+    }
+
+    override fun receive(): T {
+        val result = receiveNextElementOrStopSignal()
+        @Suppress("UNCHECKED_CAST")
+        return when {
+            result === StopSignal -> throw Channel.ChannelClosedException(null)
+            else -> result as T
+        }
+    }
+
+    override fun strum(): Strum<T> = strum { producer ->
+        while (true) {
+            val result = receiveNextElementOrStopSignal()
+            @Suppress("UNCHECKED_CAST")
+            producer.pass(when {
+                result === StopSignal -> break
+                else -> result as T
+            })
+        }
+    }
+
+    /** returns [T] | [StopSignal] */
+    private fun receiveNextElementOrStopSignal(): Any? {
+        // This lock naturally preserves semantics of how a single dropping capacity channel works
+        // Because the use cases of this type of channel almost exclusively have only a single consumer,
+        // it's most likely going to get optimized away.
+        return synchronized(this) {
+            var takenElement: T? = null
+            var thread: Thread? = null
+            state.update {
+                when {
+                    it is ExceptionThrown -> throw it.cause
+                    it === StopSignal -> return StopSignal
+                    it === Empty -> {
+                        thread = Thread.currentThread()
+                        thread
+                    }
+                    // Can't be a thread, because we are inside a lock. So it must be T
+                    else -> {
+                        @Suppress("UNCHECKED_CAST")
+                        takenElement = it as T
+                        Empty
+                    }
+                }
+            }
+            if (thread == null) {
+                @Suppress("UNCHECKED_CAST")
+                takenElement as T
+            } else {
+                var takenElement: T
+                while (true) {
+                    LockSupport.park()
+                    state.update {
+                        when {
+                            it === thread -> continue // Continue sleeping, it was just a spurious wakeup
+                            it is ExceptionThrown -> throw it.cause
+                            it === StopSignal -> return StopSignal
+                            // Can't be a thread, because we are inside a lock. So it must be T
+                            else -> {
+                                @Suppress("UNCHECKED_CAST")
+                                takenElement = it as T
+                                Empty
+                            }
+                        }
+                    }
+                    break /** Only happens when [takenElement] was set */
+                }
+                takenElement
+            }
+        }
+    }
+}
+
+/** Extremely unoptimized Channel with [ChannelOverflowPolicy.DropOldest] or [ChannelOverflowPolicy.DropLatest] semantics */
+private class DropOldestOrLatestChannel<T>(
+    private val capacity: Int,
+    private val overflowPolicy: ChannelOverflowPolicy,
+): Channel<T> {
+        private val buffer = arrayOfNulls<Any?>(capacity)
+        private var head = 0
+        private var tail = 0
+        private var size = 0
+
+        /**
+         * Can be:        [Nothing?]   | [StopSignal] | [Throwable]
+         * State meaning: ^ Open       | ^ Closed    | ^ Error
+         */
+        private var closeState: Any? = null
+
+        private val lock = ReentrantLock()
+        private val notEmpty = lock.newCondition()
+
+        override fun send(element: T) {
+            lock.withLock {
+                closeState?.throwClosedState()
+
+                if (size == capacity) {
+                    when (overflowPolicy) {
+                        ChannelOverflowPolicy.DropLatest -> return
+                        ChannelOverflowPolicy.DropOldest -> {
+                            head = (head + 1) % capacity
+                            size--
+                        }
+                        ChannelOverflowPolicy.Block -> throw IllegalStateException("Must not reach here")
+                    }
+                }
+
+                buffer[tail] = element
+                tail = (tail + 1) % capacity
+                size++
+
+                notEmpty.signal()
+            }
+        }
+
+        override fun receive(): T = lock.withLock {
+            while (size == 0) {
+                closeState?.throwClosedState()
+                notEmpty.await()
+            }
+
+            if (closeState != null && closeState !== StopSignal) throw closeState as Throwable
+
+            @Suppress("UNCHECKED_CAST")
+            val element = buffer[head] as T
+            buffer[head] = null
+
+            head = (head + 1) % capacity
+            size--
+
+            element
+        }
+
+    private fun Any.throwClosedState(): Nothing =
+        throw if (this !== StopSignal) this as Throwable else Channel.ChannelClosedException(null)
+
+    override fun close(cause: Throwable?): Boolean = lock.withLock {
+            if (cause == null && closeState == StopSignal) false
+            else {
+                if (closeState != StopSignal && cause != null) {
+                    (closeState as Throwable).addSuppressed(cause)
+                }
+                closeState = cause ?: StopSignal
+                // Wake up ALL blocked receivers so they can evaluate the closed state
+                notEmpty.signalAll()
+                true
+            }
+        }
+}
+
+
+@OptIn(ExperimentalContracts::class)
+internal inline fun <T> AtomicReference<T>.update(transform: (T) -> T) {
+    contract {
+        callsInPlace(transform, InvocationKind.AT_LEAST_ONCE)
+    }
+    while (true) {
+        val old = get()
+        val newValue = transform(old)
+        if (compareAndSet(old, newValue)) break
+    }
+}
