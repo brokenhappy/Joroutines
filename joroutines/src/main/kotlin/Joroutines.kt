@@ -86,6 +86,14 @@ fun awaitInterruption(): Nothing {
 fun <T> joroutineScope(block: ThrowingFunction<in JoroutineScope, T>): T =
     joroutineScopeInternal(StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow()), block)
 
+/**
+ * An optimized version of [joroutineScope] that inherits all limitations from [StructuredTaskScope].
+ * In this scope, [JoroutineScope.launch], [JoroutineScope.async], and [StructuredTask.join]
+ * must be called from the "control thread", which is the caller thread, which is the thread that runs [block].
+ */
+fun <T> joroutineScopeControlThread(block: ThrowingFunction<in JoroutineScope, T>): T =
+    mainThreadOptimizedJoroutineScopeInternal(StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow()), block)
+
 fun <T> joroutineScopeInternal(
     scope: StructuredTaskScope<Any?, Any>,
     block: ThrowingFunction<in JoroutineScope, T>,
@@ -177,6 +185,52 @@ fun <T> joroutineScopeInternal(
         throw e.cause!!
     }
     mainBranch.get()
+}
+
+fun <T> mainThreadOptimizedJoroutineScopeInternal(
+    scope: StructuredTaskScope<Any?, Any>,
+    block: ThrowingFunction<in JoroutineScope, T>,
+): T = scope.use { forkScope ->
+    block.applyThrowing(object : JoroutineScope {
+        override fun launch(block: ThrowingRunnable): StructuredTask {
+            val completion = CompletableFuture<Unit>()
+            val threadOrCancelled = AtomicReference<Any?>(null)
+
+            scope.fork<Any?> {
+                val ownerThread = Thread.currentThread()
+                if (!threadOrCancelled.compareAndSet(null, ownerThread)) {
+                    ownerThread.interrupt() // We don't need to decrement runningForkCounter, it happens when CancelledBeforeStarted is set.
+                    return@fork
+                }
+
+                try {
+                    block.runThrowing()
+                } catch (t: InterruptedException) {
+                    // In this situation we aren't entirely sure what's happening, yet.
+                    // It's important for us to differentiate between whether only our thread is being canceled
+                    // or whether it came from above. We should only rethrow the exception in the latter case.
+                    if (forkScope.isCancelled) throw t
+                } finally {
+                    completion.complete(Unit)
+                }
+            }
+
+            return object : StructuredTask {
+                override fun join() {
+                    completion.get()
+                }
+
+                override tailrec fun cancel() {
+                    val current = threadOrCancelled.get()
+                    if (current is Thread) {
+                        current.interrupt()
+                    } else if (!threadOrCancelled.compareAndSet(null, CancelledBeforeStarted)) {
+                        cancel()
+                    }
+                }
+            }
+        }
+    }).also { forkScope.join() }
 }
 
 fun sleep(millis: Long) {
