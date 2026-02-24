@@ -29,6 +29,7 @@ interface Strum<out T> {
 }
 
 interface StructuredStreamElementPasser<T>: JoroutineScope {
+interface StructuredStreamElementPasser<T> {
     fun pass(element: T)
 }
 
@@ -88,12 +89,12 @@ fun <T> joroutineScopeInternal(
     val mainBranch = forkScope.fork<T>(Callable {
         try {
             block.applyThrowing(object : JoroutineScope {
-                override fun launch(block: ThrowingConsumer<in JoroutineScope>): StructuredTask {
+                override fun launch(block: ThrowingRunnable): StructuredTask {
                     val completion = CompletableFuture<Unit>()
                     val threadOrCancelled = AtomicReference<Any?>(null)
 
                     runningForkCounter.incrementAndGet()
-                    forkMessages.put(Runnable {
+                    val runnable = Runnable {
                         val ownerThread = Thread.currentThread()
                         if (!threadOrCancelled.compareAndSet(null, ownerThread)) {
                             ownerThread.interrupt() // We don't need to decrement runningForkCounter, it happens when CancelledBeforeStarted is set.
@@ -101,7 +102,7 @@ fun <T> joroutineScopeInternal(
                         }
 
                         try {
-                            joroutineScope { block.acceptThrowing(it) }
+                            block.runThrowing()
                         } catch (t: InterruptedException) {
                             // In this situation we aren't entirely sure what's happening, yet.
                             // It's important for us to differentiate between whether only our thread is being canceled
@@ -186,8 +187,8 @@ fun <T> resource(resourceProducer: ThrowingFunction<ResourcePasser<T>, ProofYouC
         val stateOne: AtomicReference<Any?> = AtomicReference(Initial)
         /** [Initial] | [Thread] of producer | [Done] */
         val stateTwo: AtomicReference<Any?> = AtomicReference(Initial)
-        scope.launch { childScope ->
-            resourceProducer.applyThrowing(object : ResourcePasser<T>, JoroutineScope by childScope {
+        scope.launch {
+            resourceProducer.applyThrowing(object : ResourcePasser<T> {
                 override fun pass(resource: T): ProofYouCalledPass {
                     val producerThread = Thread.currentThread()
                     if (!stateTwo.compareAndSet(Initial, producerThread)) throw IllegalStateException("""
@@ -429,3 +430,45 @@ fun <T> MutableSharedStrum(
 //        }
     }
 }
+
+private fun <T> JoroutineScope.joroutineScopeDefaultAsyncImplementation(block: ThrowingSupplier<T>): DeferredTask<T> {
+    val deferred = CompletableFuture<T>()
+    val childTask = launch {
+        try {
+            deferred.complete(block.getThrowing())
+        } catch (t: Throwable) {
+            deferred.completeExceptionally(t)
+            throw t
+        }
+    }
+    return object : DeferredTask<T> {
+        override fun join() {
+            childTask.join()
+        }
+
+        override fun cancel() {
+            childTask.cancel()
+            deferred.cancel(/* mayInterruptIfRunning = */ true)
+        }
+
+        override fun await(): T = try {
+            deferred.get()
+        } catch (e: ExecutionException) {
+            throw e.cause!!
+        }
+    }
+}
+
+private fun wrongThreadMessage(consumerThread: Thread, alternativeFunctionName: String): String = """
+    TLDR; Use `$alternativeFunctionName` instead.
+    
+    `resource` is optimized for the case that pass is called from the same thread as the consumer thread.
+    The consumer thread was:
+    $consumerThread
+    The producer thread was:
+    ${Thread.currentThread()}
+    
+    To fix this either:
+     - Call `pass` from the same thread as the consumer thread.
+     - Use `$alternativeFunctionName` instead.
+""".trimIndent()

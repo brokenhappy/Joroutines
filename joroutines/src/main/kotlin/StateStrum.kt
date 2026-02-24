@@ -1,6 +1,6 @@
-import java.util.function.Consumer
-import java.util.function.Function
-import kotlin.coroutines.CoroutineContext
+import kotlin.contracts.ExperimentalContracts
+import kotlin.contracts.InvocationKind
+import kotlin.contracts.contract
 
 /**
  * A hot Strum that shares the current state and updates to all collectors.
@@ -18,7 +18,7 @@ interface StateStrum<out T> : Strum<T> {
  * Similar to Kotlin's MutableStateFlow.
  */
 interface MutableStateStrum<T> : StateStrum<T> {
-    /**
+    /** TODO: Replace with get() and set()
      * Updates the state value.
      */
     override var value: T
@@ -33,7 +33,7 @@ interface MutableStateStrum<T> : StateStrum<T> {
      * Updates the value atomically using the specified [function] of its value.
      * [function] may be evaluated multiple times if value is being concurrently updated.
      */
-    fun update(function: java.util.function.Function<T, T>) {
+    fun update(function: ThrowingFunction<T, T>) {
         while (true) {
             val prevValue = value
             val nextValue = function.apply(prevValue)
@@ -45,7 +45,7 @@ interface MutableStateStrum<T> : StateStrum<T> {
      * Updates the value atomically using the specified [function] of its value, and returns the new value.
      * [function] may be evaluated multiple times if value is being concurrently updated.
      */
-    fun updateAndGet(function: java.util.function.Function<T, T>): T {
+    fun updateAndGet(function: ThrowingFunction<T, T>): T {
         while (true) {
             val prevValue = value
             val nextValue = function.apply(prevValue)
@@ -57,7 +57,7 @@ interface MutableStateStrum<T> : StateStrum<T> {
      * Updates the value atomically using the specified [function] of its value, and returns the prior value.
      * [function] may be evaluated multiple times if value is being concurrently updated.
      */
-    fun getAndUpdate(function: Function<T, T>): T {
+    fun getAndUpdate(function: ThrowingFunction<T, T>): T {
         while (true) {
             val prevValue = value
             val nextValue = function.apply(prevValue)
