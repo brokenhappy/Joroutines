@@ -19,7 +19,7 @@ internal class Symbol(private val name: String) {
 
 private val None = Symbol("NONE")
 private val Pending = Symbol("PENDING")
-private val Null = Symbol("NONE")
+val Null: Any = Symbol("NONE")
 
 // StateStrum slots are allocated for its collectors
 class StateStrumSlot : AbstractSharedStrumSlot<StateStrumImpl<*>>() {
