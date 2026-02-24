@@ -272,7 +272,7 @@ fun <T> resource(resourceProducer: ThrowingFunction<ResourcePasser<T>, ProofYouC
 }
 
 fun <T> threadCrossingResource(resourceProducer: ThrowingFunction<ResourcePasser<T>, ProofYouCalledPass>): Resource<T> = object : Resource<T> {
-    override fun <R> use(consumer: ThrowingFunction<in T, R>): R = joroutineScope { scope ->
+    override fun <R> use(consumer: ThrowingFunction<in T, R>): R = joroutineScopeControlThread { scope ->
         /** [Initial] | [Thread] of consumer | [T] */
         val stateOne: AtomicReference<Any?> = AtomicReference(Initial)
         /** [Initial] | [Thread] of producer | [Done] */
@@ -350,7 +350,7 @@ private class ChannelBackedStructuredStream<T>(
         ChannelBackedStructuredStream(producer, this.capacity + capacity, overflowPolicy)
 
     override fun forEach(consumer: ThrowingConsumer<in T>) {
-        joroutineScope { scope ->
+        joroutineScopeControlThread { scope ->
             val itemTransferQueue = Channel.create<T>(capacity, overflowPolicy)
             scope.launch {
                 try {
