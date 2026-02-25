@@ -12,7 +12,10 @@ interface Strum<out T> {
     fun forEach(consumer: ThrowingConsumer<in T>)
 
     /**
-     * Runs [consumer] for each element in the stream similar to [forEach].
+     * This function has the following behavior:
+     *  - Runs [consumer] for each element in the stream similar to [forEach].
+     *  - But each time a new element is passed into this Strum,
+     *    the existing [consumer] is canceled and a new one starts.
      */
     fun forEachLatest(consumer: ThrowingConsumer<in T>) {
         joroutineScope { scope ->
