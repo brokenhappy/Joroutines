@@ -5,6 +5,7 @@
  I just swapped out suspension points with LockSupport, I just more eagerly try not to block, because it's expensive
  with virtual threads.
  */
+package com.woutwerkman.joroutines
 
 import java.util.concurrent.locks.LockSupport
 import java.util.function.Consumer

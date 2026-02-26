@@ -1,4 +1,5 @@
 import com.woutwerkman.awaitInterruption
+import com.woutwerkman.joroutines.StateStrumImpl
 import com.woutwerkman.withControlAndSubjectExecutionAlignment
 import com.woutwerkman.withExecutionAlignment
 import org.jetbrains.lincheck.Lincheck
