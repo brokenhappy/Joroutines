@@ -416,7 +416,7 @@ interface MutableSharedStrum<T>: SharedStrum<T> {
      *
      * See [tryEmit] for a non-blocking variant of this function.
      *
-     * This method is **thread-safe** and can be safely invoked from concurrent coroutines without
+     * This method is **thread-safe** and can be safely invoked from concurrent threads without
      * external synchronization.
      */
     fun emit(value: T)
@@ -434,7 +434,7 @@ interface MutableSharedStrum<T>: SharedStrum<T> {
      * the replay cache if one was configured, displacing the older elements there,
      * or dropped if no replay cache was configured. In any case, `tryEmit` returns `true`.
      *
-     * This method is **thread-safe** and can be safely invoked from concurrent coroutines without
+     * This method is **thread-safe** and can be safely invoked from concurrent threads without
      * external synchronization.
      */
     fun tryEmit(value: T): Boolean
