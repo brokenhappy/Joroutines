@@ -38,6 +38,8 @@ interface ReceiveChannel<out E> {
 interface Channel<E> : SendChannel<E>, ReceiveChannel<E> {
     class ChannelClosedException(cause: Throwable?) : RuntimeException("Channel finished", cause)
     companion object {
+        internal val DefaultCapacity = 64
+
         @JvmStatic
         fun <T> create(capacity: Int): Channel<T> {
             require(capacity >= 0) { "Channel capacity must be non-negative, but was $capacity" }
@@ -45,7 +47,7 @@ interface Channel<E> : SendChannel<E>, ReceiveChannel<E> {
         }
 
         @JvmStatic
-        fun <T> create(): Channel<T> = create(64)
+        fun <T> create(): Channel<T> = create(DefaultCapacity)
 
         @JvmStatic
         fun <T> create(capacity: Int, overflowPolicy: ChannelOverflowPolicy): Channel<T> = when (overflowPolicy) {

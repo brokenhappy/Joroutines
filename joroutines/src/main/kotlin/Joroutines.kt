@@ -1,3 +1,4 @@
+import ThrowingFunction.Companion.applyScoped
 import java.time.Duration
 import java.util.*
 import java.util.concurrent.*
@@ -47,6 +48,173 @@ interface Strum<out T> {
         @Suppress("UNCHECKED_CAST")
         e.value as T
     }
+
+    fun shared(strategy: SharingStrategy, replay: Int): Resource<SharedStrum<T>> =
+        sharedInternal(strategy, replay)
+}
+
+private sealed class SharingWhileSubscribedState<out T> {
+    object NotSubscribed : SharingWhileSubscribedState<Nothing>()
+    data class Producing<T>(
+        val sharedStrum: MutableSharedStrum<T>,
+        val subscriptionCount: Int,
+    ) : SharingWhileSubscribedState<T>()
+    data class WaitingForCancellation<T>(
+        val cancellationTask: StructuredTask,
+        val sharedStrumThatMightBeSaved: MutableSharedStrum<T>,
+    ) : SharingWhileSubscribedState<T>()
+}
+
+fun <T> Strum<T>.sharedInternal(strategy: SharingStrategy, replay: Int): Resource<SharedStrum<T>> = when (strategy) {
+    SharingStrategy.Eagerly -> resource { passer ->
+        val sharedStrum = mutableSharedStrumWithReplay<T>(replay)
+        joroutineScopeControlThread { scope ->
+            scope.launch {
+                forEach { element -> sharedStrum.emit(element) }
+            }
+            passer.pass(sharedStrum)
+        }
+    }
+    SharingStrategy.Lazily -> resource { passer ->
+        val sharedStrum = mutableSharedStrumWithReplay<T>(replay)
+        val startedLatch = CountDownLatch(1)
+        joroutineScopeControlThread { scope ->
+            scope.launch {
+                startedLatch.await()
+                forEach { element -> sharedStrum.emit(element) }
+            }
+            passer.pass(object: SharedStrum<T> {
+                override fun forEach(consumer: ThrowingConsumer<in T>): Nothing {
+                    startedLatch.countDown()
+                    sharedStrum.forEach(consumer)
+                }
+            })
+        }
+    }
+    is SharingStrategy.WhileSubscribed -> threadCrossingResource(applyScoped { scope, passer ->
+        val taskRef = object {
+            @Volatile
+            var task: StructuredTask? = null
+        }
+
+        val state = AtomicReference<SharingWhileSubscribedState<T>>(SharingWhileSubscribedState.NotSubscribed)
+
+        passer.pass(object: SharedStrum<T> {
+            override fun forEach(consumer: ThrowingConsumer<in T>): Nothing {
+                var sharedStrum: MutableSharedStrum<T>?
+                var cancellationTask: StructuredTask?
+                var weAreFirstSubscriber: Boolean
+                state.update { oldState ->
+                    sharedStrum = null
+                    cancellationTask = null
+                    weAreFirstSubscriber = false
+                    when (oldState) {
+                        SharingWhileSubscribedState.NotSubscribed -> {
+                            sharedStrum = mutableSharedStrumWithReplay(replay)
+                            weAreFirstSubscriber = true
+                            SharingWhileSubscribedState.Producing(sharedStrum, subscriptionCount = 1)
+                        }
+                        is SharingWhileSubscribedState.Producing -> {
+                            sharedStrum = oldState.sharedStrum
+                            oldState.copy(subscriptionCount = oldState.subscriptionCount + 1)
+                        }
+                        is SharingWhileSubscribedState.WaitingForCancellation -> {
+                            sharedStrum = oldState.sharedStrumThatMightBeSaved
+                            // Wooohoo, our chance to be a superhero! Let's save the existing producer from cancellation! :)
+                            // First, let's keep track of the thread that we might need to cancel if we succeed is saving the thread!
+                            cancellationTask = oldState.cancellationTask
+                            // And let's reset the state to be producing into the existing shared strum!
+                            SharingWhileSubscribedState.Producing(sharedStrum, subscriptionCount = 1)
+                        }
+                    }
+                }
+                cancellationTask?.cancel()
+                sharedStrum as MutableSharedStrum // Help the compiler, it couldn't smart cast it to not-null
+
+                if (weAreFirstSubscriber) {
+                    taskRef.task = scope.launch {
+                        this@sharedInternal.forEach { element ->
+                            sharedStrum.emit(element)
+                        }
+                    }
+                }
+                try {
+                    sharedStrum.forEach(consumer)
+                } finally {
+                    var areWeLastUnsubscriber: Boolean
+                    var cancellationTaskWeShouldStart: StructuredTaskWithDelayedStart?
+                    var task: StructuredTask?
+                    state.update { oldState ->
+                        task = null
+                        cancellationTaskWeShouldStart = null
+                        areWeLastUnsubscriber = false
+                        when (oldState) {
+                            is SharingWhileSubscribedState.WaitingForCancellation,
+                            SharingWhileSubscribedState.NotSubscribed -> error("Impossible state")
+                            is SharingWhileSubscribedState.Producing -> {
+                                val oldSubscriptionCount = oldState.subscriptionCount
+                                if (oldSubscriptionCount == 1) {
+                                    areWeLastUnsubscriber = true
+                                    if (strategy.timeToWaitBeforeCancellingAfterAllSubscribersUnsubscribe.isZero) {
+                                        // We need to fetch the task as part of the atomic set operation
+                                        // Doing it after would be a race condition.
+                                        task = taskRef.task
+                                        SharingWhileSubscribedState.NotSubscribed
+                                    } else SharingWhileSubscribedState.WaitingForCancellation(
+                                        scope.unstartedLaunch {
+                                            sleep(strategy.timeToWaitBeforeCancellingAfterAllSubscribersUnsubscribe)
+                                            var taskToCancel: StructuredTask?
+                                            state.update { oldState ->
+                                                taskToCancel = null
+                                                when (oldState) {
+                                                    SharingWhileSubscribedState.NotSubscribed ->
+                                                        return@unstartedLaunch // Our cancellation got saved, and then it got canceled again.
+                                                    is SharingWhileSubscribedState.Producing ->
+                                                        return@unstartedLaunch // Our cancellation got saved! We can abort mission
+                                                    is SharingWhileSubscribedState.WaitingForCancellation -> {
+                                                        // We need to fetch the task as part of the atomic set operation
+                                                        // Doing it after would be a race condition.
+                                                        taskToCancel = taskRef.task
+                                                        SharingWhileSubscribedState.NotSubscribed
+                                                    }
+                                                }
+                                            }
+                                            // We only reach here if we successfully claimed the cancellation, and noone saved it.
+                                            // So we can cancel the running task.
+                                            taskToCancel?.cancel()
+                                        }.also { cancellationTaskWeShouldStart = it },
+                                        oldState.sharedStrum,
+                                    )
+                                } else oldState.copy(subscriptionCount = oldSubscriptionCount - 1)
+                            }
+                        }
+                    }
+                    if (areWeLastUnsubscriber) {
+                        if (strategy.timeToWaitBeforeCancellingAfterAllSubscribersUnsubscribe.isZero) {
+                            state.set(SharingWhileSubscribedState.NotSubscribed)
+                            task!!.cancel()
+                        } else {
+                            cancellationTaskWeShouldStart!!.start()
+                        }
+                    }
+                }
+            }
+        })
+    })
+}
+
+private fun <T> mutableSharedStrumWithReplay(replay: Int): MutableSharedStrum<T> = MutableSharedStrum<T>(
+    replay,
+    extraBufferCapacity = replay.coerceAtLeast(Channel.DefaultCapacity) - replay,
+    onChannelOverflow = ChannelOverflowPolicy.Block,
+)
+
+sealed class SharingStrategy {
+    data object Eagerly : SharingStrategy()
+    data object Lazily : SharingStrategy()
+    data class WhileSubscribed @JvmOverloads constructor(
+        val timeToWaitBeforeCancellingAfterAllSubscribersUnsubscribe: Duration = Duration.ZERO,
+    ): SharingStrategy()
 }
 
 interface StructuredStreamElementPasser<T> {
@@ -81,6 +249,8 @@ interface ResourcePasser<T> {
 
 interface JoroutineScope {
     fun launch(block: ThrowingRunnable): StructuredTask
+    fun unstartedLaunch(block: ThrowingRunnable): StructuredTaskWithDelayedStart =
+        joroutineScopeDefaultLaunchUnstartedImplementation(block)
     fun <T> async(block: ThrowingSupplier<T>): DeferredTask<T> = joroutineScopeDefaultAsyncImplementation(block)
 }
 
@@ -88,6 +258,11 @@ interface StructuredTask {
     fun join()
     fun cancel()
 }
+
+interface StructuredTaskWithDelayedStart : StructuredTask {
+    fun start()
+}
+
 interface DeferredTask<T>: StructuredTask {
     fun await(): T
 }
@@ -257,6 +432,15 @@ fun <T> mainThreadOptimizedJoroutineScopeInternal(
 fun sleep(millis: Long) {
     try {
         Thread.sleep(millis)
+    } catch (e: InterruptedException) {
+        Thread.currentThread().interrupt()
+        throw e
+    }
+}
+
+fun sleep(duration: Duration) {
+    try {
+        Thread.sleep(duration)
     } catch (e: InterruptedException) {
         Thread.currentThread().interrupt()
         throw e
@@ -513,6 +697,23 @@ private fun <T> JoroutineScope.joroutineScopeDefaultAsyncImplementation(block: T
         } catch (e: ExecutionException) {
             throw e.cause!!
         }
+    }
+}
+
+private fun JoroutineScope.joroutineScopeDefaultLaunchUnstartedImplementation(
+    block: ThrowingRunnable,
+): StructuredTaskWithDelayedStart = object : StructuredTaskWithDelayedStart {
+    private val task = lazy { launch(block) }
+    override fun join() {
+        task.value.join()
+    }
+
+    override fun cancel() {
+        task.value.cancel()
+    }
+
+    override fun start() {
+        task.value
     }
 }
 
