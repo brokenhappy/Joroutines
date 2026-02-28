@@ -360,23 +360,7 @@ fun <T> joroutineScopeInternal(
 
     fun decrementForkCounter() {
         if (runningForkCounter.decrementAndGet() == 0) {
-            fun stopMainBranch(recursionDepth: Int) {
-                try {
-                    forkMessages.close()
-                } catch (e: InterruptedException) {
-                    if (recursionDepth > 10) {
-                        Thread.ofVirtual().start {
-                            stopMainBranch(0) // Just try non-cancellable fire-and-forget
-                        }
-                    } else {
-                        Thread.interrupted()
-                        stopMainBranch(recursionDepth + 1)
-                        Thread.currentThread().interrupt()
-                    }
-                    throw e
-                }
-            }
-            stopMainBranch(0)
+            nonInterruptibleAtomic(5) { forkMessages.close() }
         }
     }
 
