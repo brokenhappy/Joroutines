@@ -1,7 +1,9 @@
 import ThrowingFunction.Companion.applyScoped
 import com.woutwerkman.joroutines.ChannelOverflowPolicy
+import com.woutwerkman.joroutines.Null
 import com.woutwerkman.joroutines.SharedStrumImpl
 import com.woutwerkman.joroutines.Symbol
+import com.woutwerkman.joroutines.unpark
 import java.time.Duration
 import java.util.*
 import java.util.concurrent.*
@@ -272,7 +274,9 @@ interface DeferredTask<T>: StructuredTask {
 
 fun <T> withTimeout(timeoutMillis: Long, block: ThrowingFunction<in JoroutineScope, T>): T = joroutineScopeInternal(
     StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow()) { config ->
-        config.withTimeout(Duration.ofMillis(timeoutMillis))
+        config
+            .withTimeout(Duration.ofMillis(timeoutMillis))
+            .withThreadFactory(threadFactoryValue.orElse(Thread.ofVirtual().factory()))
     },
     block,
 )
@@ -282,8 +286,62 @@ fun awaitInterruption(): Nothing {
     throw AssertionError("Should never be reached")
 }
 
+val threadFactoryValue: ScopedValue<ThreadFactory> = ScopedValue.newInstance()
+
 fun <T> joroutineScope(block: ThrowingFunction<in JoroutineScope, T>): T =
-    joroutineScopeInternal(StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow()), block)
+    joroutineScopeInternal(createNewStructuredTaskScope(), block)
+
+/**
+ * Runs [block] with the guarantee that this will not be interrupted.
+ * Please be aware that sadly this implementation too can clear the interrupted flag during execution.
+ * The only guarantee is that if the thread running this function is interrupted before or during this function,
+ * then the interrupted flag will be set to true when this function returns.
+ * But there is no guarantee about the flag during the execution of the function.
+ */
+fun <T> nonInterruptible(block: ThrowingSupplier<T>): T {
+    val interruptibleParkedThread = Thread.currentThread()
+    val refs = object {
+        @Volatile var result: Any? = Initial
+        @Volatile var exception: Throwable? = null
+    }
+    threadFactoryValue.launchUnstructured  {
+        try {
+            refs.result = block.getThrowing()
+        } catch (e: Throwable) {
+            refs.exception = e
+        }
+        interruptibleParkedThread.unpark()
+    }
+    nonInterruptibleParkByClearingFlagsAndRestoringWhile { refs.result == Initial && refs.exception == null }
+    refs.exception?.let { throw it }
+    @Suppress("UNCHECKED_CAST")
+    return refs.result as T
+}
+
+/**
+ * Optimized version of [nonInterruptible] for the case that [atomicOperation] is an atomic operation.
+ *
+ * It will try running [atomicOperation] on the current thread [repetitions] number of times
+ * before it falls back to [nonInterruptible].
+ */
+@JvmOverloads
+fun <T> nonInterruptibleAtomic(repetitions: Int = 1, atomicOperation: ThrowingSupplier<T>): T {
+    var repetitions = repetitions
+    var wasInterrupted = false
+    try {
+        while (true) {
+            if (repetitions-- <= 0) return nonInterruptible(atomicOperation)
+            try {
+                if (Thread.interrupted()) wasInterrupted = true
+                return atomicOperation.getThrowing()
+            } catch (e: InterruptedException) {
+                continue
+            }
+        }
+    } finally {
+        if (wasInterrupted) Thread.currentThread().interrupt()
+    }
+}
 
 /**
  * An optimized version of [joroutineScope] that inherits all limitations from [StructuredTaskScope].
@@ -291,7 +349,7 @@ fun <T> joroutineScope(block: ThrowingFunction<in JoroutineScope, T>): T =
  * must be called from the "control thread", which is the caller thread, which is the thread that runs [block].
  */
 fun <T> joroutineScopeControlThread(block: ThrowingFunction<in JoroutineScope, T>): T =
-    mainThreadOptimizedJoroutineScopeInternal(StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow()), block)
+    mainThreadOptimizedJoroutineScopeInternal(createNewStructuredTaskScope(), block)
 
 fun <T> joroutineScopeInternal(
     scope: StructuredTaskScope<Any?, Any>,
@@ -385,6 +443,10 @@ fun <T> joroutineScopeInternal(
     }
     mainBranch.get()
 }
+
+@Suppress("UNCHECKED_CAST")
+private fun <T> ScopedValue<T>.orElseNull(): T? =
+    (this as ScopedValue<Any?>).orElse(Null)?.takeIf { it != Null } as T?
 
 fun <T> mainThreadOptimizedJoroutineScopeInternal(
     scope: StructuredTaskScope<Any?, Any>,
@@ -719,6 +781,28 @@ private fun JoroutineScope.joroutineScopeDefaultLaunchUnstartedImplementation(
         task.value
     }
 }
+
+/** Yes... Messing with the flags is a big yuckity yuck, but I don't see another way */
+private inline fun nonInterruptibleParkByClearingFlagsAndRestoringWhile(condition: () -> Boolean) {
+    var wasInterrupted = false
+    val currentThread = Thread.currentThread()
+    do {
+        if (Thread.interrupted()) wasInterrupted = true
+        LockSupport.park()
+    } while (condition())
+    if (wasInterrupted) currentThread.interrupt()
+}
+
+private fun createNewStructuredTaskScope(): StructuredTaskScope<Any?, in Any> = StructuredTaskScope.open(
+    StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow(),
+    threadFactoryValue
+        .orElseNull()
+        ?.let { threadFactory -> { it.withThreadFactory(threadFactory) } }
+        ?: { it },
+)
+
+internal fun ScopedValue<ThreadFactory>.launchUnstructured(block: Runnable): Thread =
+    orElse(Thread.ofVirtual().factory()).newThread(block).also { it.start() }
 
 private fun wrongThreadMessage(consumerThread: Thread, alternativeFunctionName: String): String = """
     TLDR; Use `$alternativeFunctionName` instead.
