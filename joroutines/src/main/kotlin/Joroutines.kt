@@ -54,6 +54,12 @@ interface Strum<out T> {
         e.value as T
     }
 
+    fun filter(predicate: ThrowingFunction<in T, Boolean>): Strum<T> = strum { producer ->
+        forEach { element ->
+            if (predicate.applyThrowing(element)) producer.pass(element)
+        }
+    }
+
     fun shared(strategy: SharingStrategy, replay: Int): Resource<SharedStrum<T>> =
         sharedInternal(strategy, replay)
 }
