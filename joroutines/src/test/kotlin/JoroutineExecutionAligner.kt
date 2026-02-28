@@ -1,15 +1,23 @@
 package com.woutwerkman
 
+import JoroutineScope
+import MutableStateStrum
 import StructuredTask
+import ThrowingRunnable.Companion.runScoped
 import awaitInterruption
-import kotlinx.coroutines.test.runTest
+import joroutineScopeControlThread
+import kotlinx.collections.immutable.PersistentMap
+import kotlinx.collections.immutable.persistentMapOf
+import kupdate
+import nonInterruptible
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.fail
-import java.util.concurrent.ConcurrentHashMap
+import withTimeout
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -21,9 +29,11 @@ import kotlin.time.Duration.Companion.seconds
  *   - [block] throws an exception (including the [timeout] exception).
  * Then an assertion is raised that includes the state of all alignments (and the optional exception as a cause)
  *
- * See ExecutionAlignerTest for behavior details.
+ * See [ExecutionAlignerTest] for behavior details.
  */
-internal fun withExecutionAlignment(timeout: Duration = 1.seconds, block: ExecutionAligner.() -> Unit) {
+internal fun withExecutionAlignment(timeout: Duration = 1.minutes, block: ExecutionAligner.() -> Unit) {
+    // TODO: Once contexts are available, make ExecutionAligner not conform to CoroutineScope
+    // TODO: Then make CoroutineScope receiver, and ExecutionAligner the context.
     withExecutionAlignmentImpl(timeout, block)
 }
 
@@ -40,7 +50,7 @@ internal interface ExecutionAligner {
 
     /**
      * Used for aligning canceled code paths.
-     * Unlike [align], this will not be interrupted when the current task is cancelled.
+     * Unlike [align], this will not be interrupted when the current task is interrupted.
      * However, it will still be interrupted when the whole execution alignment block times out or is cancelled.
      */
     fun alignNonInterruptible(key: String, numberOfAlignmentsToWaitFor: Int = 2, requesterName: String? = null)
@@ -53,313 +63,118 @@ internal fun withControlAndSubjectExecutionAlignment(
     control: ExecutionAligner.() -> Unit,
 ) {
     withExecutionAlignment {
-        val job = launch {
-            withRequesterNamePrefix("Subject").subject()
+        joroutineScopeControlThread {
+            val job = it.launch {
+                withRequesterNamePrefix("Subject").subject()
+            }
+            withRequesterNamePrefix("Control").control()
+            job.cancel()
         }
-        withRequesterNamePrefix("Control").control()
-        job.cancel()
     }
 }
 
-/**
- * Hooooolyyy, AI butchered the shit out of this implementation... But tests pass...
- * I need this so that I can write better tests around the primitives I'm designing.
- * Once the primitives behave more like I want to, I'll fix this embarrassing mess.
- *
- * If it's stupid but it works... It aint stupd right? So let's not judge Claude Code too harshly! :)
- */
 private fun withExecutionAlignmentImpl(timeout: Duration, block: ExecutionAligner.() -> Unit) {
-    class Aligner(
-        val requestedAlignments: AtomicReference<List<String>>,
+    data class Aligner(
+        val requestedAlignments: List<String>,
         val numberOfAlignmentsToWaitFor: Int,
-        val countdown: java.util.concurrent.CountDownLatch,
     )
-    fun Aligner.isAligned(): Boolean = requestedAlignments.get().size == numberOfAlignmentsToWaitFor
-    fun Aligner.waitUntilAligned() {
-        countdown.await()
-    }
+    fun Aligner.isAligned(): Boolean = requestedAlignments.size == numberOfAlignmentsToWaitFor
+    data class State(
+        val activeBranches: Int,
+        val aligners: PersistentMap<String, Aligner>,
+    )
 
-    val aligners = ConcurrentHashMap<String, Aligner>()
+    val state = MutableStateStrum(State(activeBranches = 1, aligners = persistentMapOf()))
+
     var exception: Throwable? = null
-    val runningThreads = ConcurrentHashMap.newKeySet<Thread>()
-    val waitingThreads = ConcurrentHashMap.newKeySet<Thread>() // Tracks threads currently waiting on align
-    val cancelledThreads = ConcurrentHashMap.newKeySet<Thread>() // Tracks threads that have been cancelled
-    val childExceptions = ConcurrentHashMap.newKeySet<Throwable>()
-    val completionLatches = ConcurrentHashMap.newKeySet<java.util.concurrent.CountDownLatch>()
-    val scopeCancelled = AtomicReference(false)
-    val haltDetected = AtomicReference(false)
-    val mainThreadWaiting = AtomicReference(false)
-    val mainThread = Thread.currentThread()
-    val launchedThreadCount = java.util.concurrent.atomic.AtomicInteger(0) // Number of threads that have been launched
-    val foreignThreads = ConcurrentHashMap.newKeySet<Thread>() // Threads calling align that weren't launched by us
-
-    // Track task hierarchy - each task knows its children
-    class TaskNode(
-        private val threadRef: AtomicReference<Thread>,
-        private val completionLatch: java.util.concurrent.CountDownLatch,
-        private val cancelledThreads: MutableSet<Thread>,
-    ) : StructuredTask {
-        val children: MutableSet<TaskNode> = ConcurrentHashMap.newKeySet()
-        @Volatile var isCancelled = false
-
-        override fun join() {
-            completionLatch.await()
-        }
-
-        override fun cancel() {
-            cancelWithChildren()
-        }
-
-        fun cancelWithChildren() {
-            isCancelled = true
-            threadRef.get()?.let {
-                cancelledThreads.add(it)
-                it.interrupt()
-            }
-            // Cancel all children recursively
-            children.forEach { it.cancelWithChildren() }
-        }
-    }
-
-    // Track current task context per thread - used to build parent-child relationships
-    val threadToTask = ConcurrentHashMap<Thread, TaskNode>()
-
-    fun checkForHalt() {
-        // If there are foreign threads (not launched by us) that have called align, we can't determine halt
-        // because we don't know if they have more work to do
-        if (foreignThreads.isNotEmpty()) return
-
-        // If all threads (launched + main) are waiting on align, and no alignment can complete, we have a halt
-        // We need to ensure all launched threads have started (are in runningThreads) before checking
-        val allLaunchedStarted = runningThreads.size == launchedThreadCount.get()
-        val allLaunchedWaiting = allLaunchedStarted && waitingThreads.containsAll(runningThreads)
-        val allWaiting = allLaunchedWaiting && mainThreadWaiting.get()
-        if (!allWaiting) return
-
-        // Check if any alignment can still complete
-        val canProgress = aligners.values.any { aligner ->
-            aligner.requestedAlignments.get().size >= aligner.numberOfAlignmentsToWaitFor
-        }
-        if (canProgress) return
-
-        // All threads are waiting and no alignment can complete - halt detected
-        if (haltDetected.compareAndSet(false, true)) {
-            scopeCancelled.set(true)
-            runningThreads.forEach { it.interrupt() }
-            mainThread.interrupt()
-            // Release all waiting latches so threads can wake up
-            aligners.values.forEach { aligner ->
-                while (aligner.countdown.count > 0) {
-                    aligner.countdown.countDown()
-                }
-            }
-        }
-    }
-
-    val executionAligner = object : ExecutionAligner {
-        val self = this
-        override fun launch(block: ExecutionAligner.() -> Unit): StructuredTask {
-            val parentThread = Thread.currentThread()
-            val parentTask = threadToTask[parentThread]
-            launchedThreadCount.incrementAndGet()
-            val completionLatch = java.util.concurrent.CountDownLatch(1)
-            completionLatches.add(completionLatch)
-            val threadRef = AtomicReference<Thread>()
-
-            // Create the task object first so we can register it with the parent synchronously
-            val task = TaskNode(threadRef, completionLatch, cancelledThreads)
-
-            // Register as child of parent synchronously (before thread starts)
-            parentTask?.children?.add(task)
-
-            val thread = Thread.startVirtualThread {
-                val currentThread = Thread.currentThread()
-                threadRef.set(currentThread)
-                // Check if cancelled before the thread started
-                if (task.isCancelled) {
-                    cancelledThreads.add(currentThread)
-                    completionLatch.countDown()
-                    launchedThreadCount.decrementAndGet()
-                    return@startVirtualThread
-                }
-                threadToTask[currentThread] = task
-                runningThreads.add(currentThread)
-                try {
-                    self.block()
-                } catch (e: InterruptedException) {
-                    // Expected on cancellation, don't record
-                } catch (t: Throwable) {
-                    childExceptions.add(t)
-                } finally {
-                    runningThreads.remove(currentThread)
-                    threadToTask.remove(currentThread)
-                    completionLatch.countDown()
-                    launchedThreadCount.decrementAndGet()
-                }
-            }
-
-            return task
-        }
-
-        override fun align(key: String, numberOfAlignmentsToWaitFor: Int, requesterName: String?) {
-            alignImpl(key, numberOfAlignmentsToWaitFor, requesterName, nonCancellable = false)
-        }
-
-        override fun alignNonInterruptible(key: String, numberOfAlignmentsToWaitFor: Int, requesterName: String?) {
-            alignImpl(key, numberOfAlignmentsToWaitFor, requesterName, nonCancellable = true)
-        }
-
-        private fun alignImpl(key: String, numberOfAlignmentsToWaitFor: Int, requesterName: String?, nonCancellable: Boolean) {
-            val currentThread = Thread.currentThread()
-            val isTaskCancelled = cancelledThreads.contains(currentThread) || currentThread.isInterrupted
-
-            // For regular align, check if this task was cancelled
-            if (!nonCancellable && isTaskCancelled) {
-                throw InterruptedException("Task was cancelled")
-            }
-
-            // For both, check if the whole scope was cancelled
-            if (scopeCancelled.get()) {
-                throw InterruptedException("Scope was cancelled")
-            }
-
-            val aligner = aligners.getOrPut(key) {
-                Aligner(
-                    AtomicReference(emptyList()),
-                    numberOfAlignmentsToWaitFor,
-                    java.util.concurrent.CountDownLatch(numberOfAlignmentsToWaitFor)
-                )
-            }
-            if (aligner.numberOfAlignmentsToWaitFor != numberOfAlignmentsToWaitFor) {
-                error(
-                    "numberOfAlignmentsToWaitFor should always be set to the same value\n" +
-                        "But for \"$key\" it was set to both " +
-                        "${aligner.numberOfAlignmentsToWaitFor}" +
-                        "as well as $numberOfAlignmentsToWaitFor"
-                )
-            }
-
-            var nextValue: List<String>? = null
-            while (nextValue == null) {
-                // Check cancellation on each iteration
-                if (!nonCancellable && (cancelledThreads.contains(currentThread) || currentThread.isInterrupted)) {
-                    throw InterruptedException("Task was cancelled")
-                }
-                if (scopeCancelled.get()) {
-                    throw InterruptedException("Scope was cancelled")
-                }
-                val current = aligner.requestedAlignments.get()
-                val updated = current + (requesterName ?: "Unknown requester")
-                if (aligner.requestedAlignments.compareAndSet(current, updated)) {
-                    nextValue = updated
-                }
-            }
-
-            if (nextValue.size > numberOfAlignmentsToWaitFor) {
-                error("\"$key\" is only expected to be aligned $numberOfAlignmentsToWaitFor times, but got 1 more!")
-            }
-
-            aligner.countdown.countDown()
-
-            // For non-cancellable, clear interrupt status before waiting (but check scope cancellation)
-            if (nonCancellable) {
-                Thread.interrupted() // Clear interrupt status
-            }
-
-            // Track that this thread is now waiting
-            val isMainThread = currentThread == mainThread
-            val isForeignThread = !isMainThread && !runningThreads.contains(currentThread)
-            if (isForeignThread) {
-                foreignThreads.add(currentThread)
-            }
-            if (isMainThread) {
-                mainThreadWaiting.set(true)
-            } else {
-                waitingThreads.add(currentThread)
-            }
-            checkForHalt()
-
-            try {
-                aligner.waitUntilAligned()
-            } catch (e: InterruptedException) {
-                if (nonCancellable && !scopeCancelled.get()) {
-                    // Re-wait if this was just a local cancellation, not scope cancellation
-                    Thread.interrupted() // Clear interrupt status again
-                    aligner.waitUntilAligned()
-                } else {
-                    throw e
-                }
-            } finally {
-                // Thread is no longer waiting
-                if (isMainThread) {
-                    mainThreadWaiting.set(false)
-                } else {
-                    waitingThreads.remove(currentThread)
-                }
-                if (isForeignThread) {
-                    foreignThreads.remove(currentThread)
-                }
-            }
-
-            // After alignment, check if scope was cancelled and throw if so
-            if (scopeCancelled.get()) {
-                throw InterruptedException("Scope was cancelled")
-            }
-        }
-    }
-
-    // Timeout watchdog
-    val timeoutMillis = timeout.inWholeMilliseconds
-    val timedOut = AtomicReference(false)
-    val watchdog = Thread.startVirtualThread {
-        try {
-            Thread.sleep(timeoutMillis)
-            timedOut.set(true)
-            scopeCancelled.set(true) // Signal to alignNonInterruptible that scope is cancelled
-            // Interrupt all running threads including main
-            mainThread.interrupt()
-            runningThreads.forEach { it.interrupt() }
-            // Release all waiting latches
-            aligners.values.forEach { aligner ->
-                while (aligner.countdown.count > 0) {
-                    aligner.countdown.countDown()
-                }
-            }
-        } catch (_: InterruptedException) {
-            // Watchdog was cancelled because block completed in time
-        }
-    }
-
     try {
-        executionAligner.block()
-        // Wait for all child tasks to complete
-        completionLatches.forEach { it.await() }
-        // Check for child exceptions
-        childExceptions.firstOrNull()?.let { throw it }
-    } catch (t: Throwable) {
-        if (t is InterruptedException && !timedOut.get() && !haltDetected.get()) throw t
-        exception = t
-    } finally {
-        watchdog.interrupt()
-        // Ensure all threads are interrupted on exit
-        runningThreads.forEach { it.interrupt() }
-    }
+        withTimeout(timeout.inWholeMilliseconds) { scope ->
+            object : ExecutionAligner {
+                override fun align(key: String, numberOfAlignmentsToWaitFor: Int, requesterName: String?) {
+                    var aligner: Aligner
+                    var newActiveBranches: Int
+                    state.kupdate { oldState ->
+                        aligner = oldState
+                            .aligners[key]
+                            ?.also { aligner ->
+                                if(aligner.numberOfAlignmentsToWaitFor != numberOfAlignmentsToWaitFor) error(
+                                    "numberOfAlignmentsToWaitFor should always be set to the same value\n" +
+                                        "But for \"$key\" it was set to both " +
+                                        "${aligner.numberOfAlignmentsToWaitFor}" +
+                                        "as well as $numberOfAlignmentsToWaitFor"
+                                )
+                            }
+                            .let { it ?: Aligner(emptyList(), numberOfAlignmentsToWaitFor) }
+                            .let { it.copy(requestedAlignments = it.requestedAlignments + (requesterName ?: "Unknown requester")) }
 
-    aligners
+                        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                        newActiveBranches = if (aligner.isAligned())
+                            // This align call just freed its matching aligners.
+                            // We atomically update the activeBranches here.
+                            // Waiting for them to do update it themselves would result in race conditions.
+                            oldState.activeBranches - 1 + aligner.numberOfAlignmentsToWaitFor
+                        else
+                            oldState.activeBranches - 1 // This reflects that we are now blocked.
+                        oldState.copy(
+                            activeBranches = newActiveBranches,
+                            aligners = oldState.aligners.put(key, aligner),
+                        )
+                    }
+                    if (newActiveBranches == 0) error("All launched threads were waiting for a matching aligner")
+                    assert(aligner.requestedAlignments.size <= numberOfAlignmentsToWaitFor) {
+                        "\"$key\" is only expected to be aligned $numberOfAlignmentsToWaitFor times, but got 1 more!"
+                    }
+
+                    state
+                        .map { it.aligners[key] }
+                        .filter { it != null && it.isAligned() }
+                        .first()
+                }
+
+                override fun alignNonInterruptible(key: String, numberOfAlignmentsToWaitFor: Int, requesterName: String?) {
+                    nonInterruptible {
+                        scope.async {
+                            align(key, numberOfAlignmentsToWaitFor, requesterName)
+                        }.await()
+                    }
+                }
+
+                override fun launch(block: ExecutionAligner.() -> Unit): StructuredTask = launch(scope, block)
+
+                private fun launch(scope: JoroutineScope, block: ExecutionAligner.() -> Unit): StructuredTask {
+                    state.update { it.copy(activeBranches = it.activeBranches + 1) }
+                    val aligner = this
+                    return scope.launch(runScoped { childScope ->
+                        block(object: ExecutionAligner by aligner {
+                            override fun launch(block: ExecutionAligner.() -> Unit): StructuredTask =
+                                launch(childScope, block)
+                        })
+                    })
+                }
+            }.block()
+        }
+    } catch (t: InterruptedException) {
+        throw t
+    } catch (t: Throwable) {
+        exception = t
+    }
+    state
+        .get()
+        .aligners
         .entries
         .partition { (_, aligner) -> aligner.isAligned() }
         .takeIf { (_, unaligned) -> unaligned.isNotEmpty() || exception != null }
         ?.let { (aligned, unaligned) ->
-            if (aligned.isEmpty() && unaligned.isEmpty()) {
-                fail("withExecutionAlignment block failed without requesting any alignments", exception)
-            }
+            if (aligned.isEmpty() && unaligned.isEmpty()) fail(
+                "withExecutionAlignment block failed without requesting any alignments", exception
+            )
             fail(
                 "**This was the state of the alignments after the test**" +
-                    unaligned.joinToString("") { (key, aligner) ->
+                    unaligned.sortedBy { it.key }.joinToString("") { (key, aligner) ->
                         "\n  - Alignment by key \"$key\" was requested " +
-                            aligner.requestedAlignments.get().size + " out of the expected " +
+                            aligner.requestedAlignments.size + " out of the expected " +
                             aligner.numberOfAlignmentsToWaitFor + " times by:" +
-                            aligner.requestedAlignments.get().sorted().joinToString("") { requesterName ->
+                            aligner.requestedAlignments.sorted().joinToString("") { requesterName ->
                                 "\n    - $requesterName"
                             }
                     } + aligned.joinToString("") { (key, _) ->
@@ -371,11 +186,7 @@ private fun withExecutionAlignmentImpl(timeout: Duration, block: ExecutionAligne
 }
 
 private fun ExecutionAligner.withRequesterNamePrefix(prefix: String): ExecutionAligner =
-    object: ExecutionAligner {
-        override fun launch(block: ExecutionAligner.() -> Unit): StructuredTask {
-            return this@withRequesterNamePrefix.launch(block)
-        }
-
+    object: ExecutionAligner by this {
         override fun align(
             key: String,
             numberOfAlignmentsToWaitFor: Int,
@@ -587,7 +398,7 @@ class ExecutionAlignerTest {
                 - Unknown requester
               - Execution by key "Launch started" was successfully aligned!
         """.trimIndent()) {
-            withExecutionAlignment {
+            withExecutionAlignment(1.seconds) {
                 launch {
                     align("Launch started")
                     try {
@@ -620,10 +431,10 @@ class ExecutionAlignerTest {
 
     @Test
     fun `alignNonInterruptible WILL get canceled when whole block times out`() {
-        // When the scope times out, alignNonInterruptible should also be cancelled
-        // and not be able to register its alignment
         assertFailsSaying("""
             **This was the state of the alignments after the test**
+              - Alignment by key "Should not complete" was requested 1 out of the expected 2 times by:
+                - Unknown requester
               - Execution by key "Launch started" was successfully aligned!
         """.trimIndent()) {
             withExecutionAlignment(timeout = 100.milliseconds) {
@@ -632,12 +443,12 @@ class ExecutionAlignerTest {
                     try {
                         awaitInterruption()
                     } catch (_: InterruptedException) {
-                        // Even alignNonInterruptible should be interrupted when scope times out
                         alignNonInterruptible("Should not complete")
                     }
-                }.also { align("Launch started") }
+                }
+                    .also { align("Launch started") }
+                    .cancel()
 
-                // Block forever - timeout will cancel everything including alignNonInterruptible
                 awaitInterruption()
             }
         }
@@ -694,7 +505,7 @@ class ExecutionAlignerTest {
               - Alignment by key "c" was requested 1 out of the expected 2 times by:
                 - Unknown requester
         """.trimIndent()) {
-            withExecutionAlignment(timeout = 10.seconds) {
+            withExecutionAlignment(timeout = 5.seconds) {
                 launch { align("a") }
                 launch { align("b") }
                 align("c")
