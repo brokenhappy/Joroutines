@@ -17,7 +17,6 @@ import withTimeout
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -31,7 +30,7 @@ import kotlin.time.Duration.Companion.seconds
  *
  * See [ExecutionAlignerTest] for behavior details.
  */
-internal fun withExecutionAlignment(timeout: Duration = 1.minutes, block: ExecutionAligner.() -> Unit) {
+internal fun withExecutionAlignment(timeout: Duration = 1.seconds, block: ExecutionAligner.() -> Unit) {
     // TODO: Once contexts are available, make ExecutionAligner not conform to CoroutineScope
     // TODO: Then make CoroutineScope receiver, and ExecutionAligner the context.
     withExecutionAlignmentImpl(timeout, block)
