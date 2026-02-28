@@ -80,7 +80,7 @@ private class JoxChannelBackedImpl<T>(capacity: Int): Channel<T> {
         when (val result = delegate.sendOrClosed(element ?: Null)) {
             null -> { /* Success! */ }
             is ChannelDone -> throw Channel.ChannelClosedException(null)
-            is ChannelError -> throw result.cause
+            is ChannelError -> throw result.cause ?: Channel.ChannelClosedException(null)
             else -> throw IllegalStateException("Channel closed for unknown reason")
         }
     }
@@ -100,7 +100,7 @@ private class JoxChannelBackedImpl<T>(capacity: Int): Channel<T> {
     private inline fun receiveOrWhenDone(actionToDoWhenDone: () -> Nothing): T =
         when (val result = delegate.receiveOrClosed()) {
             is ChannelDone -> actionToDoWhenDone()
-            is ChannelError -> throw result.cause
+            is ChannelError -> throw result.cause ?: actionToDoWhenDone()
             else -> result.takeUnless { it === Null } as T
         }
 }
