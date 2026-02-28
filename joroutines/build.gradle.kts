@@ -14,6 +14,7 @@ dependencies {
     implementation(libs.jox.channels)
     testImplementation(kotlin("test"))
     testImplementation(libs.kotlinxCoroutines)
+    testImplementation(libs.immutable.collections)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.jetbrains.lincheck)
 }
