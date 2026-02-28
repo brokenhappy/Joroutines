@@ -288,8 +288,8 @@ fun <T> withTimeout(timeoutMillis: Long, block: ThrowingFunction<in JoroutineSco
 )
 
 fun awaitInterruption(): Nothing {
-    sleep(Long.MAX_VALUE)
-    throw AssertionError("Should never be reached")
+    while (!Thread.currentThread().isInterrupted) LockSupport.park()
+    throw InterruptedException()
 }
 
 val threadFactoryValue: ScopedValue<ThreadFactory> = ScopedValue.newInstance()
