@@ -503,7 +503,7 @@ fun sleep(duration: Duration) {
 }
 
 private val Done = Symbol("Done")
-private val Initial = Symbol("Initial")
+internal val Initial = Symbol("Initial")
 
 fun <T> resource(resourceProducer: ThrowingFunction<ResourcePasser<T>, ProofYouCalledPass>): Resource<T> = object : Resource<T> {
     override fun <R> use(consumer: ThrowingFunction<in T, R>): R {
