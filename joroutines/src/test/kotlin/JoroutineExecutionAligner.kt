@@ -10,13 +10,17 @@ import kotlinx.collections.immutable.PersistentMap
 import kotlinx.collections.immutable.persistentMapOf
 import kupdate
 import nonInterruptible
+import org.jetbrains.annotations.ApiStatus
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.fail
+import threadFactoryValue
 import withTimeout
+import java.util.concurrent.ThreadFactory
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -36,7 +40,7 @@ internal fun withExecutionAlignment(timeout: Duration = 1.seconds, block: Execut
     withExecutionAlignmentImpl(timeout, block)
 }
 
-internal interface ExecutionAligner {
+internal interface ExecutionAligner: JoroutineScope {
     /**
      * Either it:
      *  - Releases the other threads that are waiting for `align([key])`.
@@ -54,7 +58,9 @@ internal interface ExecutionAligner {
      */
     fun alignNonInterruptible(key: String, numberOfAlignmentsToWaitFor: Int = 2, requesterName: String? = null)
 
-    fun launch(block: ExecutionAligner.() -> Unit): StructuredTask
+    @ApiStatus.Internal
+    /** Internal API that allows other utilities to share when something is considered blocked */
+    fun <R> consideringBlocked(block: () -> R): R
 }
 
 internal fun withControlAndSubjectExecutionAlignment(
@@ -73,6 +79,7 @@ internal fun withControlAndSubjectExecutionAlignment(
 }
 
 private fun withExecutionAlignmentImpl(timeout: Duration, block: ExecutionAligner.() -> Unit) {
+    val previousFactory = threadFactoryValue.orElse(Thread.ofVirtual().factory())
     data class Aligner(
         val requestedAlignments: List<String>,
         val numberOfAlignmentsToWaitFor: Int,
@@ -87,70 +94,75 @@ private fun withExecutionAlignmentImpl(timeout: Duration, block: ExecutionAligne
 
     var exception: Throwable? = null
     try {
-        withTimeout(timeout.inWholeMilliseconds) { scope ->
-            object : ExecutionAligner {
-                override fun align(key: String, numberOfAlignmentsToWaitFor: Int, requesterName: String?) {
-                    var aligner: Aligner
-                    var newActiveBranches: Int
-                    state.kupdate { oldState ->
-                        aligner = oldState
-                            .aligners[key]
-                            ?.also { aligner ->
-                                if(aligner.numberOfAlignmentsToWaitFor != numberOfAlignmentsToWaitFor) error(
-                                    "numberOfAlignmentsToWaitFor should always be set to the same value\n" +
-                                        "But for \"$key\" it was set to both " +
-                                        "${aligner.numberOfAlignmentsToWaitFor}" +
-                                        "as well as $numberOfAlignmentsToWaitFor"
-                                )
-                            }
-                            .let { it ?: Aligner(emptyList(), numberOfAlignmentsToWaitFor) }
-                            .let { it.copy(requestedAlignments = it.requestedAlignments + (requesterName ?: "Unknown requester")) }
-
-                        if (Thread.currentThread().isInterrupted) throw InterruptedException()
-                        newActiveBranches = if (aligner.isAligned())
-                            // This align call just freed its matching aligners.
-                            // We atomically update the activeBranches here.
-                            // Waiting for them to do update it themselves would result in race conditions.
-                            oldState.activeBranches - 1 + aligner.numberOfAlignmentsToWaitFor
-                        else
-                            oldState.activeBranches - 1 // This reflects that we are now blocked.
-                        oldState.copy(
-                            activeBranches = newActiveBranches,
-                            aligners = oldState.aligners.put(key, aligner),
-                        )
-                    }
-                    if (newActiveBranches == 0) error("All launched threads were waiting for a matching aligner")
-                    assert(aligner.requestedAlignments.size <= numberOfAlignmentsToWaitFor) {
-                        "\"$key\" is only expected to be aligned $numberOfAlignmentsToWaitFor times, but got 1 more!"
-                    }
-
-                    state
-                        .map { it.aligners[key] }
-                        .filter { it != null && it.isAligned() }
-                        .first()
+        ScopedValue.where(threadFactoryValue, ThreadFactory { runnable ->
+            state.update { it.copy(activeBranches = it.activeBranches + 1) }
+            previousFactory.newThread {
+                try {
+                    runnable.run()
+                } finally {
+                    state.update { it.copy(activeBranches = it.activeBranches - 1) }
                 }
+            }
+        }).run {
+            withTimeout(timeout.inWholeMilliseconds) { scope ->
+                object : ExecutionAligner, JoroutineScope by scope {
+                    override fun align(key: String, numberOfAlignmentsToWaitFor: Int, requesterName: String?) {
+                        var aligner: Aligner
+                        var newActiveBranches: Int
+                        state.kupdate { oldState ->
+                            aligner = oldState
+                                .aligners[key]
+                                ?.also { aligner ->
+                                    if(aligner.numberOfAlignmentsToWaitFor != numberOfAlignmentsToWaitFor) error(
+                                        "numberOfAlignmentsToWaitFor should always be set to the same value\n" +
+                                            "But for \"$key\" it was set to both " +
+                                            "${aligner.numberOfAlignmentsToWaitFor}" +
+                                            "as well as $numberOfAlignmentsToWaitFor"
+                                    )
+                                }
+                                .let { it ?: Aligner(emptyList(), numberOfAlignmentsToWaitFor) }
+                                .let { it.copy(requestedAlignments = it.requestedAlignments + (requesterName ?: "Unknown requester")) }
 
-                override fun alignNonInterruptible(key: String, numberOfAlignmentsToWaitFor: Int, requesterName: String?) {
-                    nonInterruptible {
-                        scope.async {
-                            align(key, numberOfAlignmentsToWaitFor, requesterName)
-                        }.await()
+                            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                            newActiveBranches = if (aligner.isAligned())
+                                // This align call just freed its matching aligners.
+                                // We atomically update the activeBranches here.
+                                // Waiting for them to do update it themselves would result in race conditions.
+                                oldState.activeBranches - 1 + aligner.numberOfAlignmentsToWaitFor
+                            else
+                                oldState.activeBranches - 1 // This reflects that we are now blocked.
+                            oldState.copy(
+                                activeBranches = newActiveBranches,
+                                aligners = oldState.aligners.put(key, aligner),
+                            )
+                        }
+                        if (newActiveBranches == 0) error("All launched threads were waiting for a matching aligner")
+                        assert(aligner.requestedAlignments.size <= numberOfAlignmentsToWaitFor) {
+                            "\"$key\" is only expected to be aligned $numberOfAlignmentsToWaitFor times, but got 1 more!"
+                        }
+
+                        state
+                            .map { it.aligners[key] }
+                            .filter { it != null && it.isAligned() }
+                            .first()
                     }
-                }
 
-                override fun launch(block: ExecutionAligner.() -> Unit): StructuredTask = launch(scope, block)
+                    override fun <R> consideringBlocked(block: () -> R): R = try {
+                        state.update { it.copy(activeBranches = it.activeBranches - 1) }
+                        block()
+                    } finally {
+                        state.update { it.copy(activeBranches = it.activeBranches + 1) }
+                    }
 
-                private fun launch(scope: JoroutineScope, block: ExecutionAligner.() -> Unit): StructuredTask {
-                    state.update { it.copy(activeBranches = it.activeBranches + 1) }
-                    val aligner = this
-                    return scope.launch(runScoped { childScope ->
-                        block(object: ExecutionAligner by aligner {
-                            override fun launch(block: ExecutionAligner.() -> Unit): StructuredTask =
-                                launch(childScope, block)
-                        })
-                    })
-                }
-            }.block()
+                    override fun alignNonInterruptible(key: String, numberOfAlignmentsToWaitFor: Int, requesterName: String?) {
+                        nonInterruptible {
+                            scope.async {
+                                align(key, numberOfAlignmentsToWaitFor, requesterName)
+                            }.await()
+                        }
+                    }
+                }.block()
+            }
         }
     } catch (t: InterruptedException) {
         throw t

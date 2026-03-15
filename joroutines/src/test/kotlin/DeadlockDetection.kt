@@ -1,14 +1,19 @@
+import com.woutwerkman.ExecutionAligner
 import com.woutwerkman.withExecutionAlignment
 import org.junit.jupiter.api.Test
 import java.util.Collections
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ThreadFactory
-import kotlin.time.Duration.Companion.milliseconds
 
 internal interface DeadlockDetectionScope: JoroutineScope {
     fun awaitDeadlock()
+
+    context(aligner: ExecutionAligner)
+    fun awaitDeadlock(): Unit = aligner.consideringBlocked { awaitDeadlockWithoutContext() }
 }
+
+private fun DeadlockDetectionScope.awaitDeadlockWithoutContext() = awaitDeadlock()
 
 /**
  * Because of the limited operations the JVM currently exposes,
@@ -21,10 +26,13 @@ internal fun <T> withDeadlockDetection(block: DeadlockDetectionScope.() -> T): T
     var result: Any? = Initial
     ScopedValue.where(threadFactoryValue, ThreadFactory { runnable ->
         var thread: Thread? = null
-        thread = previousFactory.newThread({
-            runnable.run()
-            currentThreads.remove(thread)
-        })
+        thread = previousFactory.newThread {
+            try {
+                runnable.run()
+            } finally {
+                currentThreads.remove(thread)
+            }
+        }
         currentThreads.add(thread)
         thread
     }).run {
