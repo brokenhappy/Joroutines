@@ -1,3 +1,4 @@
+import ThrowingFunction.Companion.applyScoped
 import com.woutwerkman.withControlAndSubjectExecutionAlignment
 import com.woutwerkman.withExecutionAlignment
 import kotlin.test.*
@@ -166,5 +167,7 @@ class ResourceTest {
     }
 }
 
-fun <T> resource(resourceProducer: ResourcePasser<T>.() -> ProofYouCalledPass): Resource<T> =
-    resource(ThrowingFunction { resourceProducer(it) })
+fun <T> resource(resourceProducer: ResourcePasser<T>.() -> Unit): Resource<T> =
+    resource(ThrowingConsumer { resourceProducer(it) })
+
+fun <T, R> Resource<T>.kuse(block: JoroutineScope.(T) -> R): R = this.use(applyScoped(block))
