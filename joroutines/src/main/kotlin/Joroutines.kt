@@ -1,3 +1,4 @@
+import ThrowingConsumer.Companion.consumeScoped
 import ThrowingFunction.Companion.applyScoped
 import com.woutwerkman.joroutines.ChannelOverflowPolicy
 import com.woutwerkman.joroutines.Null
@@ -77,16 +78,18 @@ private sealed class SharingWhileSubscribedState<out T> {
 }
 
 fun <T> Strum<T>.sharedInternal(strategy: SharingStrategy, replay: Int): Resource<SharedStrum<T>> = when (strategy) {
-    SharingStrategy.Eagerly -> resource { passer ->
+    SharingStrategy.Eagerly -> threadCrossingResource { passer ->
         val sharedStrum = mutableSharedStrumWithReplay<T>(replay)
         joroutineScopeControlThread { scope ->
             scope.launch {
                 forEach { element -> sharedStrum.emit(element) }
             }
-            passer.pass(sharedStrum)
+            scope.launch {
+                passer.pass(sharedStrum)
+            }
         }
     }
-    SharingStrategy.Lazily -> resource { passer ->
+    SharingStrategy.Lazily -> threadCrossingResource { passer ->
         val sharedStrum = mutableSharedStrumWithReplay<T>(replay)
         val startedLatch = CountDownLatch(1)
         joroutineScopeControlThread { scope ->
@@ -94,15 +97,17 @@ fun <T> Strum<T>.sharedInternal(strategy: SharingStrategy, replay: Int): Resourc
                 startedLatch.await()
                 forEach { element -> sharedStrum.emit(element) }
             }
-            passer.pass(object: SharedStrum<T> {
-                override fun forEach(consumer: ThrowingConsumer<in T>): Nothing {
-                    startedLatch.countDown()
-                    sharedStrum.forEach(consumer)
-                }
-            })
+            scope.launch {
+                passer.pass(object: SharedStrum<T> {
+                    override fun forEach(consumer: ThrowingConsumer<in T>): Nothing {
+                        startedLatch.countDown()
+                        sharedStrum.forEach(consumer)
+                    }
+                })
+            }
         }
     }
-    is SharingStrategy.WhileSubscribed -> threadCrossingResource(applyScoped { scope, passer ->
+    is SharingStrategy.WhileSubscribed -> threadCrossingResource(consumeScoped { scope, passer ->
         val taskRef = object {
             @Volatile
             var task: StructuredTask? = null
@@ -132,7 +137,7 @@ fun <T> Strum<T>.sharedInternal(strategy: SharingStrategy, replay: Int): Resourc
                         is SharingWhileSubscribedState.WaitingForCancellation -> {
                             sharedStrum = oldState.sharedStrumThatMightBeSaved
                             // Wooohoo, our chance to be a superhero! Let's save the existing producer from cancellation! :)
-                            // First, let's keep track of the thread that we might need to cancel if we succeed is saving the thread!
+                            // First, let's keep track of the thread that we might need to cancel if we succeed in saving the thread!
                             cancellationTask = oldState.cancellationTask
                             // And let's reset the state to be producing into the existing shared strum!
                             SharingWhileSubscribedState.Producing(sharedStrum, subscriptionCount = 1)
@@ -255,7 +260,7 @@ interface Resource<out T> {
 
 interface ResourcePasser<T> {
     /** Passes the resource produced by a producer to a resource consumer */
-    fun pass(resource: T): ProofYouCalledPass
+    fun pass(resource: T)
 }
 
 interface JoroutineScope {
@@ -279,10 +284,12 @@ interface DeferredTask<T>: StructuredTask {
 }
 
 fun <T> withTimeout(timeoutMillis: Long, block: ThrowingFunction<in JoroutineScope, T>): T = joroutineScopeInternal(
-    StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow()) { config ->
-        config
-            .withTimeout(Duration.ofMillis(timeoutMillis))
-            .withThreadFactory(threadFactoryValue.orElse(Thread.ofVirtual().factory()))
+    { joiner ->
+        StructuredTaskScope.open(joiner) { config ->
+            config
+                .withTimeout(Duration.ofMillis(timeoutMillis))
+                .withThreadFactory(threadFactoryValue.orElse(Thread.ofVirtual().factory()))
+        }
     },
     block,
 )
@@ -295,7 +302,15 @@ fun awaitInterruption(): Nothing {
 val threadFactoryValue: ScopedValue<ThreadFactory> = ScopedValue.newInstance()
 
 fun <T> joroutineScope(block: ThrowingFunction<in JoroutineScope, T>): T =
-    joroutineScopeInternal(createNewStructuredTaskScope(), block)
+    joroutineScopeInternal(scope = { joiner ->
+        StructuredTaskScope.open(
+            joiner,
+            threadFactoryValue
+                .orElseNull()
+                ?.let { threadFactory -> { it.withThreadFactory(threadFactory) } }
+                ?: { it },
+        )
+    }, block)
 
 /**
  * Runs [block] with the guarantee that this will not be interrupted.
@@ -357,11 +372,36 @@ fun <T> nonInterruptibleAtomic(repetitions: Int = 1, atomicOperation: ThrowingSu
 fun <T> joroutineScopeControlThread(block: ThrowingFunction<in JoroutineScope, T>): T =
     mainThreadOptimizedJoroutineScopeInternal(createNewStructuredTaskScope(), block)
 
-fun <T> joroutineScopeInternal(
+internal inline fun <T> joroutineScopeInternal(
+    scope: (StructuredTaskScope.Joiner<Any?, Void>) -> StructuredTaskScope<Any?, Any>,
+    block: ThrowingFunction<in JoroutineScope, T>,
+): T {
+    val forkMessages = Channel.unlimited<Runnable>()
+    val delegate = StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow<Any?>()
+    return joroutineScopeInternal(
+        scope(
+            object : StructuredTaskScope.Joiner<Any?, Void> by delegate {
+                override fun onComplete(subtask: StructuredTaskScope.Subtask<out Any?>?): Boolean =
+                    delegate.onComplete(subtask).also {
+                        if (it) forkMessages.close()
+                    }
+
+                override fun onFork(subtask: StructuredTaskScope.Subtask<out Any?>?): Boolean = delegate.onFork(subtask)
+
+                override fun result(): Void? = delegate.result()
+            }
+//            StructuredTaskScope.Joiner.awaitAllSuccessfulOrThrow<Any?>(),
+        ),
+        forkMessages,
+        block,
+    )
+}
+
+internal fun <T> joroutineScopeInternal(
     scope: StructuredTaskScope<Any?, Any>,
+    forkMessages: Channel<Runnable>,
     block: ThrowingFunction<in JoroutineScope, T>,
 ): T = scope.use { forkScope ->
-    val forkMessages = Channel.create<Runnable>(4)
     val runningForkCounter = AtomicInteger(1) // Start at 1 to account for main branch
 
     fun decrementForkCounter() {
@@ -391,7 +431,14 @@ fun <T> joroutineScopeInternal(
                             // In this situation we aren't entirely sure what's happening, yet.
                             // It's important for us to differentiate between whether only our thread is being canceled
                             // or whether it came from above. We should only rethrow the exception in the latter case.
+                            // And yes, technically checking isCancelled is always a race condition in threads.
+                            // Because threads might have cleared their own flag, even though they are cancelling.
+                            // But luckily, we don't care about false negatives.
                             if (forkScope.isCancelled) throw t
+                        } catch (t: Throwable) {
+                            runningForkCounter.set(-1) // We claim cancellation of the task
+                            forkMessages.close()
+                            throw t
                         } finally {
                             decrementForkCounter()
                             completion.complete(Unit)
@@ -450,7 +497,7 @@ fun <T> mainThreadOptimizedJoroutineScopeInternal(
             scope.fork<Any?> {
                 val ownerThread = Thread.currentThread()
                 if (!threadOrCancelled.compareAndSet(null, ownerThread)) {
-                    ownerThread.interrupt() // We don't need to decrement runningForkCounter, it happens when CancelledBeforeStarted is set.
+                    completion.complete(Unit)
                     return@fork
                 }
 
@@ -494,23 +541,18 @@ fun sleep(millis: Long) {
 }
 
 fun sleep(duration: Duration) {
-    try {
-        Thread.sleep(duration)
-    } catch (e: InterruptedException) {
-        Thread.currentThread().interrupt()
-        throw e
-    }
+    sleep(duration.toMillis())
 }
 
 private val Done = Symbol("Done")
 internal val Initial = Symbol("Initial")
 
-fun <T> resource(resourceProducer: ThrowingFunction<ResourcePasser<T>, ProofYouCalledPass>): Resource<T> = object : Resource<T> {
+fun <T> resource(resourceProducer: ThrowingConsumer<ResourcePasser<T>>): Resource<T> = object : Resource<T> {
     override fun <R> use(consumer: ThrowingFunction<in T, R>): R {
         val thread = Thread.currentThread()
         var result: Any? = Initial
-        resourceProducer.applyThrowing(object : ResourcePasser<T> {
-            override fun pass(resource: T): ProofYouCalledPass =
+        resourceProducer.acceptThrowing(object : ResourcePasser<T> {
+            override fun pass(resource: T) {
                 if (thread != Thread.currentThread()) throw IllegalStateException("""
                     |Illegal thread for passing resource.
                     |${wrongThreadMessage(consumerThread = thread, alternativeFunctionName = "threadCrossingResource")}
@@ -522,8 +564,8 @@ fun <T> resource(resourceProducer: ThrowingFunction<ResourcePasser<T>, ProofYouC
                 """.trimIndent())
                 else {
                     result = consumer.applyThrowing(resource)
-                    ProofYouCalledPass.Instance
                 }
+            }
         })
         if (result == Initial) throw IllegalStateException("`resource` producer MUST call `pass`")
         @Suppress("UNCHECKED_CAST")
@@ -531,62 +573,64 @@ fun <T> resource(resourceProducer: ThrowingFunction<ResourcePasser<T>, ProofYouC
     }
 }
 
-fun <T> threadCrossingResource(resourceProducer: ThrowingFunction<ResourcePasser<T>, ProofYouCalledPass>): Resource<T> = object : Resource<T> {
-    override fun <R> use(consumer: ThrowingFunction<in T, R>): R = joroutineScopeControlThread { scope ->
-        /** [Initial] | [Thread] of consumer | [T] */
-        val stateOne: AtomicReference<Any?> = AtomicReference(Initial)
-        /** [Initial] | [Thread] of producer | [Done] */
-        val stateTwo: AtomicReference<Any?> = AtomicReference(Initial)
-        scope.launch {
-            resourceProducer.applyThrowing(object : ResourcePasser<T> {
-                override fun pass(resource: T): ProofYouCalledPass {
-                    val producerThread = Thread.currentThread()
-                    if (!stateTwo.compareAndSet(Initial, producerThread)) throw IllegalStateException("""
-                        Resources must be produced (by calling pass) only once.
-                        The current state is:
-                        ${stateOne.get()}
-                        And now you are trying to pass:
-                        $resource
-                    """.trimIndent())
-                    val producedBeforeConsumerBlocked = stateOne.compareAndSet(Initial, resource)
-                    if (!producedBeforeConsumerBlocked) {
-                        // If we lost the race, we need to unblock the consumer waiting for the resource.
-                        val threadOfConsumer = stateOne.get()
-                        stateOne.set(resource)
-                        LockSupport.unpark(threadOfConsumer as Thread)
-                    } else {
-                        stateOne.set(resource)
+fun <T> threadCrossingResource(resourceProducer: ThrowingConsumer<ResourcePasser<T>>): Resource<T> = object : Resource<T> {
+    override fun <R> use(consumer: ThrowingFunction<in T, R>): R {
+        var result: Any? = Initial
+        joroutineScopeControlThread { scope ->
+            /** [Initial] | [Thread] of consumer | [T] */
+            val stateOne: AtomicReference<Any?> = AtomicReference(Initial)
+            /** [Initial] | [Thread] of producer | [Done] */
+            val stateTwo: AtomicReference<Any?> = AtomicReference(Initial)
+            scope.launch {
+                resourceProducer.acceptThrowing(object : ResourcePasser<T> {
+                    override fun pass(resource: T) {
+                        val producerThread = Thread.currentThread()
+                        if (!stateTwo.compareAndSet(Initial, producerThread)) throw IllegalStateException("""
+                            Resources must be produced (by calling pass) only once.
+                            The current state is:
+                            ${stateOne.get()}
+                            And now you are trying to pass:
+                            $resource
+                        """.trimIndent())
+                        val producedBeforeConsumerBlocked = stateOne.compareAndSet(Initial, resource)
+                        if (!producedBeforeConsumerBlocked) {
+                            // If we lost the race, we need to unblock the consumer waiting for the resource.
+                            val threadOfConsumer = stateOne.get()
+                            stateOne.set(resource)
+                            LockSupport.unpark(threadOfConsumer as Thread)
+                        } else {
+                            stateOne.set(resource)
+                        }
+                        while (true) {
+                            LockSupport.park()
+                            if (stateTwo.get() !== producerThread) break
+                            if (producerThread.isInterrupted) throw InterruptedException()
+                        }
                     }
+                })
+            }
+            scope.launch {
+                val consumerThread = Thread.currentThread()
+                if (stateOne.compareAndSet(Initial, consumerThread)) {
                     while (true) {
                         LockSupport.park()
-                        if (stateTwo.get() !== producerThread) break
-                        if (producerThread.isInterrupted) throw InterruptedException()
+                        if (stateOne.get() !== consumerThread) break
+                        if (consumerThread.isInterrupted) throw InterruptedException()
                     }
-                    return ProofYouCalledPass.Instance
                 }
-            })
-        }
-        val consumerThread = Thread.currentThread()
-        if (stateOne.compareAndSet(Initial, consumerThread)) {
-            while (true) {
-                LockSupport.park()
-                if (stateOne.get() !== consumerThread) break
-                if (consumerThread.isInterrupted) throw InterruptedException()
+
+                @Suppress("UNCHECKED_CAST")
+                result = consumer.apply(stateOne.get() as T)
+                    .also {
+                        val thread = stateTwo.get() as Thread
+                        stateTwo.set(Done)
+                        LockSupport.unpark(thread)
+                    }
             }
         }
-
         @Suppress("UNCHECKED_CAST")
-        consumer.apply(stateOne.get() as T)
-            .also {
-                val thread = stateTwo.get() as Thread
-                stateTwo.set(Done)
-                LockSupport.unpark(thread)
-            }
+        return result as R
     }
-}
-
-open class ProofYouCalledPass private constructor() {
-    internal object Instance: ProofYouCalledPass()
 }
 
 private val CancelledBeforeStarted = Symbol("CancelledBeforeStarted")
