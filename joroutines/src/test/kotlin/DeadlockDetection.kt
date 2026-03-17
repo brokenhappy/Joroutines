@@ -1,10 +1,18 @@
 import com.woutwerkman.ExecutionAligner
+import com.woutwerkman.joroutines.unpark
 import com.woutwerkman.withExecutionAlignment
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 import java.util.Collections
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ThreadFactory
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.LockSupport
+import kotlin.test.assertEquals
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.measureTime
 
 internal interface DeadlockDetectionScope: JoroutineScope {
     fun awaitDeadlock()
@@ -52,6 +60,7 @@ internal fun <T> withDeadlockDetection(block: DeadlockDetectionScope.() -> T): T
                                 if (observedSize == currentThreads.size && itCurrentlyLooksLikeADeadlock(currentThread)) return
                             }
                         }
+                        Thread.yield()
                     }
                 }
 
@@ -111,21 +120,76 @@ internal class DeadlockDetectionTest {
     }
 
     @Test
-    fun `works with execution aligner`() {
-        withTimeout(100) {
-            withDeadlockDetection {
-                withExecutionAlignment {
-                    val task = launch {
-                        align("foo")
+    fun `halt detection triggers when awaitDeadlock is used with ExecutionAligner context`() {
+        val elapsed = measureTime {
+            assertThrows<Throwable> {
+                withDeadlockDetection {
+                    withExecutionAlignment(2.seconds) {
+                        launch { align("foo") }
+                        awaitDeadlock()
                     }
-                    val task2 = launch {
-                        align("bar")
-                    }
-                    awaitDeadlock()
-                    align("foo")
-                    align("bar")
                 }
             }
         }
+        assert(elapsed < 1.seconds) { "Halt should be detected quickly, not after timeout. Took ${elapsed}ms" }
+    }
+
+    @Test
+    fun `stress test waiting race condition`() {
+        // This test is technically not reliable, but it seems stable enough on my machine rn
+        val reps = 20000
+        (0..100)
+            .map { _ ->
+                val counter = AtomicInteger(0)
+                try {
+                    joroutineScope {
+                        withDeadlockDetection {
+                            launch {
+                                // Two coroutines will alternatingly park to increment the counter
+                                // The deadlock detection can read both as waiting in case it reads just
+                                // in between they swap waiting states. Meaning it would detect a false positive
+                                // This will determine very roughly how likely it is to happen.
+                                joroutineScope {
+                                    // Don't use lock or synchronized, it's too well optimized by JIT.
+                                    // Instead we have this manual solution.
+                                    val done = Any()
+                                    val alternatingParkState = AtomicReference<Any?>(null)
+                                    repeat(2) {
+                                        launch {
+                                            repeat(reps) {
+                                                val ourThread = Thread.currentThread()
+                                                val lastState = alternatingParkState.getAndUpdate { ourThread }
+                                                when {
+                                                    lastState is Thread -> lastState.unpark()
+                                                    lastState === done -> return@launch
+                                                    else -> { /* Do nothing when it's null */ }
+                                                }
+                                                counter.incrementAndGet()
+                                                while (true) {
+                                                    LockSupport.park()
+                                                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                                                    if (alternatingParkState.get() != ourThread) break
+                                                }
+                                            }
+                                            (alternatingParkState.getAndUpdate { done } as? Thread)?.unpark()
+                                        }
+                                    }
+                                }
+                                error("Control flow exception. This will cancel awaitDeadlock")
+                            }
+                            awaitDeadlock() // Should never detect it. But there is a decent chance it will.
+                        }
+                    }
+                } catch (i: InterruptedException) {
+                    throw i
+                } catch (_: Throwable) {
+                    // Ignore
+                }
+                counter.get()
+            }
+            .average()
+            .also { actual ->
+                assertEquals(reps * 2.0, actual, 0.00000001)
+            }
     }
 }

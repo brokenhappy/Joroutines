@@ -2,8 +2,6 @@ package com.woutwerkman
 
 import JoroutineScope
 import MutableStateStrum
-import StructuredTask
-import ThrowingRunnable.Companion.runScoped
 import awaitInterruption
 import joroutineScopeControlThread
 import kotlinx.collections.immutable.PersistentMap
@@ -20,7 +18,6 @@ import java.util.concurrent.ThreadFactory
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -90,7 +87,7 @@ private fun withExecutionAlignmentImpl(timeout: Duration, block: ExecutionAligne
         val aligners: PersistentMap<String, Aligner>,
     )
 
-    val state = MutableStateStrum(State(activeBranches = 1, aligners = persistentMapOf()))
+    val state = MutableStateStrum(State(activeBranches = 0, aligners = persistentMapOf()))
 
     var exception: Throwable? = null
     try {
