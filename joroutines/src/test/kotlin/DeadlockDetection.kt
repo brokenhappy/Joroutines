@@ -7,7 +7,6 @@ import java.util.Collections
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ThreadFactory
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 import kotlin.test.assertEquals
@@ -52,16 +51,26 @@ internal fun <T> withDeadlockDetection(block: DeadlockDetectionScope.() -> T): T
                         val observedSize = currentThreads.size
                         if (itCurrentlyLooksLikeADeadlock(currentThread)) {
                             if (observedSize == 2) return // There can be no race condition in this case. This is the only 100% confident result we can have.
-                            Thread.yield()
-                            if (observedSize == currentThreads.size && itCurrentlyLooksLikeADeadlock(currentThread)) {
-                                Thread.yield()
-                                // Yeah... I hope no one sees this :p
-                                // But it's my best effort to have a decently confident guess of a deadlock
-                                if (observedSize == currentThreads.size && itCurrentlyLooksLikeADeadlock(currentThread)) return
+                            fun checkIfItStillHolds(): Boolean {
+                                yieldInterruptible()
+                                return observedSize == currentThreads.size && itCurrentlyLooksLikeADeadlock(currentThread)
                             }
+                            /**
+                             * The probability that we observe a race condition 50 times in a row is extremely unlike.
+                             * Why 50? Good question, I just took that number out of my ass when trying to run
+                             * [DeadlockDetectionTest.`stress test waiting race condition`],
+                             * with 50 I wasn't able to reproduce a single failure in minutes of running the test.
+                             * With 25, it was about a 1/2 chance for me to fail.
+                             */
+                            if ((0..50).all { checkIfItStillHolds() }) return
                         }
-                        Thread.yield()
+                        yieldInterruptible()
                     }
+                }
+
+                private fun yieldInterruptible() {
+                    Thread.yield()
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
                 }
 
                 private fun itCurrentlyLooksLikeADeadlock(currentThread: Thread): Boolean = currentThreads.all {
@@ -137,10 +146,10 @@ internal class DeadlockDetectionTest {
     @Test
     fun `stress test waiting race condition`() {
         // This test is technically not reliable, but it seems stable enough on my machine rn
-        val reps = 20000
-        (0..100)
+        val reps = 200000
+        (0..10)
             .map { _ ->
-                val counter = AtomicInteger(0)
+                var falsePositiveDeadlockDetectionCount = 0
                 try {
                     joroutineScope {
                         withDeadlockDetection {
@@ -164,7 +173,6 @@ internal class DeadlockDetectionTest {
                                                     lastState === done -> return@launch
                                                     else -> { /* Do nothing when it's null */ }
                                                 }
-                                                counter.incrementAndGet()
                                                 while (true) {
                                                     LockSupport.park()
                                                     if (Thread.currentThread().isInterrupted) throw InterruptedException()
@@ -177,7 +185,10 @@ internal class DeadlockDetectionTest {
                                 }
                                 error("Control flow exception. This will cancel awaitDeadlock")
                             }
-                            awaitDeadlock() // Should never detect it. But there is a decent chance it will.
+                            while (true) {
+                                awaitDeadlock()
+                                falsePositiveDeadlockDetectionCount++
+                            }
                         }
                     }
                 } catch (i: InterruptedException) {
@@ -185,11 +196,11 @@ internal class DeadlockDetectionTest {
                 } catch (_: Throwable) {
                     // Ignore
                 }
-                counter.get()
+                falsePositiveDeadlockDetectionCount
             }
-            .average()
-            .also { actual ->
-                assertEquals(reps * 2.0, actual, 0.00000001)
+            .sum()
+            .also { totalFalsePositiveDeadlockDetectionCount ->
+                assertEquals(0, totalFalsePositiveDeadlockDetectionCount)
             }
     }
 }
