@@ -1,5 +1,4 @@
 import ThrowingConsumer.Companion.consumeScoped
-import ThrowingFunction.Companion.applyScoped
 import com.woutwerkman.joroutines.ChannelOverflowPolicy
 import com.woutwerkman.joroutines.Null
 import com.woutwerkman.joroutines.SharedStrumImpl
@@ -418,11 +417,12 @@ internal fun <T> joroutineScopeInternal(
                     val threadOrCancelled = AtomicReference<Any?>(null)
 
                     runningForkCounter.incrementAndGet()
-                    val runnable = Runnable {
+
+                    forkMessages.send {
                         val ownerThread = Thread.currentThread()
                         if (!threadOrCancelled.compareAndSet(null, ownerThread)) {
                             ownerThread.interrupt() // We don't need to decrement runningForkCounter, it happens when CancelledBeforeStarted is set.
-                            return@Runnable
+                            return@send
                         }
 
                         try {
@@ -444,8 +444,6 @@ internal fun <T> joroutineScopeInternal(
                             completion.complete(Unit)
                         }
                     }
-
-                    forkMessages.send(runnable)
 
                     return object : StructuredTask {
                         override fun join() {
@@ -792,6 +790,7 @@ private fun <T> JoroutineScope.joroutineScopeDefaultAsyncImplementation(block: T
         }
 
         override fun await(): T = try {
+            // TODO: There is a big problem that if the Thread never starts, this await waits forever.
             deferred.get()
         } catch (e: ExecutionException) {
             throw e.cause!!

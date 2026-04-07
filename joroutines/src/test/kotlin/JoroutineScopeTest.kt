@@ -1,6 +1,8 @@
 import com.woutwerkman.withControlAndSubjectExecutionAlignment
 import com.woutwerkman.withExecutionAlignment
 import org.opentest4j.AssertionFailedError
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -225,6 +227,25 @@ class JoroutineScopeTest {
             }
         }
         assertTrue(level3Ran.get())
+    }
+
+    /** This is the critical atomicity guarantee of a launch */
+    @Test
+    fun `launch after cancellation is still run`() {
+        val future = CompletableFuture<Unit>()
+        // We create an extra scope to make sure we don't interrupt the testing scope
+        joroutineScope {
+            launch {
+                val thread = Thread.currentThread()
+                joroutineScope { scope ->
+                    thread.interrupt()
+                    scope.launch {
+                        future.complete(Unit)
+                    }
+                }
+            }
+        }
+        future.get(100, TimeUnit.MILLISECONDS)
     }
 
     @Test
